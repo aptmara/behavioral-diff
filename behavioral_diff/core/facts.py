@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from .outside import KINDS as OUTSIDE_KINDS
+
 FACTS_SCHEMA = 1
 
 MAX_CONFIGS = 10_000
@@ -83,6 +85,24 @@ class FileFact:
     path: str
     unit: str
     outside_shape: str
+    outside: str | None = None  # Extract.outsides の id。項目を出さないアダプタは None
+
+
+@dataclass
+class OutsideItem:
+    """関数の外の1項目。parent は同じ一覧の中の番号。"""
+
+    kind: str
+    name: str
+    scope: str
+    text: str
+    shape: str
+    line: int
+    end_line: int
+    parent: int | None = None
+    access: str | None = None
+    doc: str | None = None
+    function: str | None = None  # 宣言の関数の key
 
 
 @dataclass
@@ -162,6 +182,7 @@ class Extract:
     units: dict[str, UnitResult]
     files: list[FileFact]
     functions: list[Function]
+    outsides: dict[str, list[OutsideItem]] = field(default_factory=dict)
 
 
 # --- 基本の検査 -----------------------------------------------------------
@@ -450,6 +471,40 @@ def _function(item) -> Function:
     )
 
 
+def _outsides(data) -> dict[str, list[OutsideItem]]:
+    table = _obj(data, "outsides")
+    if len(table) > MAX_UNITS:
+        raise FactsError("outsides: 件数が上限を超えています")
+    result: dict[str, list[OutsideItem]] = {}
+    total = 0
+    for key, value in table.items():
+        items: list[OutsideItem] = []
+        value = _list(value, "outsides")
+        total += len(value)
+        if total > MAX_ITEMS:
+            raise FactsError("outsides: 項目の件数が上限を超えています")
+        for item in value:
+            item = _obj(item, "outsides[]")
+            where = "outsides[]"
+            kind = _str(_get(item, "kind", where), "outside.kind")
+            parent = item.get("parent")
+            if parent is not None and _int(parent, "outside.parent") >= len(items):
+                raise FactsError("outside.parent: 自分より前の番号ではありません")
+            optional = {name: None if item.get(name) is None else _str(item[name], f"outside.{name}")
+                        for name in ("access", "doc", "function")}
+            items.append(OutsideItem(
+                kind=kind if kind in OUTSIDE_KINDS else "other",
+                name=_str(_get(item, "name", where), "outside.name"),
+                scope=_str(item.get("scope", ""), "outside.scope"),
+                text=_str(_get(item, "text", where), "outside.text"),
+                shape=_str(_get(item, "shape", where), "outside.shape"),
+                line=_int(_get(item, "line", where), "outside.line"),
+                end_line=_int(_get(item, "end_line", where), "outside.end_line"),
+                parent=parent, **optional))
+        result[_str(key, "outsides", empty=False)] = items
+    return result
+
+
 def parse_extract(data, plan: Plan) -> Extract:
     """plan と突き合わせて読む。failed の単位の関数とファイルは捨てる。"""
     data = _obj(data, "root")
@@ -473,13 +528,17 @@ def parse_extract(data, plan: Plan) -> Extract:
             raise FactsError(f"{where}: 単位 {unit_id[:100]!r} がありません")
         return units[unit_id].status == "ok"
 
+    outsides = _outsides(data.get("outsides", {}))
     files = []
     for item in _list(_get(data, "files", "root"), "files"):
         item = _obj(item, "files[]")
         unit_id = _str(_get(item, "unit", "files[]"), "file.unit")
         if unit_ok(unit_id, "files[]"):
+            outside = item.get("outside")
+            if outside is not None and _str(outside, "file.outside") not in outsides:
+                raise FactsError(f"files[]: outsides に {outside[:100]!r} がありません")
             files.append(FileFact(_path(_get(item, "path", "files[]"), "file.path"), unit_id,
-                                  _str(_get(item, "outside_shape", "files[]"), "file.outside_shape")))
+                                  _str(_get(item, "outside_shape", "files[]"), "file.outside_shape"), outside))
 
     functions = []
     total_nodes = 0
@@ -491,4 +550,4 @@ def parse_extract(data, plan: Plan) -> Extract:
             if total_nodes > MAX_NODES:
                 raise FactsError("nodes: 件数が上限を超えています")
             functions.append(function)
-    return Extract(info, units, files, functions)
+    return Extract(info, units, files, functions, outsides)

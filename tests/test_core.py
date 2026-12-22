@@ -17,7 +17,7 @@ from behavioral_diff.core.ports import AnalyzerError
 from behavioral_diff.core.facts import FactsError, parse_extract, parse_plan
 from behavioral_diff.core.match import aggregate, match
 from behavioral_diff.core.ports import ChangedFile
-from behavioral_diff.core.select import select
+from behavioral_diff.core.select import contexts, select
 from behavioral_diff.report.summary_md import render_summary
 from support import compare_op, flatten, function, node, run_compare, settings
 
@@ -391,7 +391,7 @@ def test_flow_invariants_on_random_trees(monkeypatch):
 
 
 def report_for(before_units, after_units, changed, before_functions=(), after_functions=(), outside=({}, {}),
-               fail=((), ()), errors=(None, None), configs=None):
+               fail=((), ()), errors=(None, None), configs=None, items=({}, {})):
     """単位は {key: [入力...] または {path: ハッシュ}}。changed は (status, 旧パス, 新パス)。"""
     plans, extracts = [], []
     for side, (units, functions) in enumerate(((before_units, before_functions), (after_units, after_functions))):
@@ -416,9 +416,20 @@ def report_for(before_units, after_units, changed, before_functions=(), after_fu
                 result["status"] = "failed"
         # 実際のアダプタと同じく、主ファイルと変更ファイルのうち読み込んだものを返す。outside が None なら読み込まない
         wanted = {path for _, old, new in changed for path in (old, new)} | outside[side].keys()
-        data["files"] = [{"path": p, "unit": u["id"], "outside_shape": outside[side].get(p, "same")}
+        def shape_of(p, u):  # 構成ごとに違う形は dict で渡す
+            value = outside[side].get(p, "same")
+            return value[u["config"]] if isinstance(value, dict) else value
+
+        data["files"] = [{"path": p, "unit": u["id"], "outside_shape": shape_of(p, u)}
                          for u in entries for p in u["inputs"]
                          if (p in wanted or p == u["key"]) and outside[side].get(p, "same") is not None]
+        data["outsides"] = {}
+        for entry, unit in zip(data["files"], [u for u in entries for p in u["inputs"]
+                                               if (p in wanted or p == u["key"]) and outside[side].get(p, "same") is not None]):
+            if entry["path"] in items[side]:
+                value = items[side][entry["path"]]  # 構成ごとに違う一覧は dict で渡す
+                entry["outside"] = f"{entry['path']}:{unit['config']}"
+                data["outsides"][entry["outside"]] = value[unit["config"]] if isinstance(value, dict) else value
         data["functions"] = [{**f, "unit": u["id"]} for u in entries for f in functions
                              if f["range"]["path"] in u["inputs"] and f.get("in", u["config"]) == u["config"]]
         extracts.append(parse_extract(data, plans[-1]))
@@ -864,3 +875,271 @@ def test_context_has_its_own_shorter_timeout(monkeypatch):
     for timeout in (1800, 60):
         ProcessAnalyzer("x", timeout=timeout).context(Path("."), Path("."), {})
     assert seen == [300, 60]
+
+
+# --- 関数の外の項目 --------------------------------------------------------
+
+def item(kind, name, text=None, scope="", line=1, parent=None, shape=None, **extra):
+    text = f"{kind} {name}" if text is None else text
+    return {"kind": kind, "name": name, "scope": scope, "text": text, "shape": shape or text,
+            "line": line, "end_line": line, "parent": parent, **extra}
+
+
+def items_report(old, new, changed=MODIFIED, functions=((), ()), outside=None):
+    """old と new は path -> 項目の一覧。"""
+    def units(side, digest):
+        return {path: {path: digest} for path in side}
+
+    shapes = outside or tuple({path: str(n) for path in side} for n, side in enumerate((old, new)))
+    return report_for(units(old, "1"), units(new, "2"), changed, *functions, outside=shapes, items=(old, new))
+
+
+def changes(report, path="a.cpp"):
+    return next(f for f in report["files"] if f["path"] == path)["outside_changes"]
+
+
+def brief(entries):
+    return [(c["op"], c["kind"], c["name"]) for c in entries]
+
+
+def diff(old, new):
+    return changes(items_report({"a.cpp": old}, {"a.cpp": new}))
+
+
+def test_outside_items_added_removed_changed():
+    report = items_report({"a.cpp": [item("member", "speed", "float speed = 1", access="private", line=3),
+                                     item("variable", "gone", line=4)]},
+                          {"a.cpp": [item("member", "speed", "float speed = 2", access="private", line=5),
+                                     item("alias", "New", line=9)]})
+    assert brief(changes(report)) == [("removed", "variable", "gone"), ("changed", "member", "speed"),
+                                      ("added", "alias", "New")]
+    changed = changes(report)[1]
+    assert changed["label"] == "メンバ変数" and changed["before"]["text"] == "float speed = 1"
+    assert changed["after"] == {"path": "a.cpp", "line": 5, "end_line": 5, "text": "float speed = 2",
+                                "access": "private", "label": "メンバ変数", "scope": ""}
+    assert warned(report) == [] and report["summary"]["outside_items"] == 3
+    assert report["summary"]["outside_changed"] == 1 and report["files"][0]["outside_changed"]
+
+
+def test_outside_kind_change_and_access_and_unknown_kind():
+    found = diff([item("macro", "N", "#define N 3"), item("member", "x", access="private")],
+                 [item("variable", "N", "constexpr int N = 3"), item("member", "x", access="public")])
+    assert brief(found) == [("changed", "variable", "N"), ("changed", "member", "x")]
+    assert (found[0]["before"]["label"], found[0]["after"]["label"]) == ("マクロ", "変数")
+    assert (found[1]["before"]["access"], found[1]["after"]["access"]) == ("private", "public")
+    assert brief(diff([], [item("csharp_thing", "X")])) == [("added", "other", "X")]
+
+
+def test_outside_reorder():
+    a, b, c = (item("member", name) for name in "abc")
+    assert brief(diff([a, b, c], [b, c, a])) == [("reordered", "member", "a")]
+    assert brief(diff([item("other", "", "x"), item("other", "", "y")],
+                      [item("other", "", "y"), item("other", "", "x")])) == [("reordered", "other", "")]
+    # 別の親の下へ移ったものも示す
+    space = item("namespace", "n")
+    assert brief(diff([space, item("import", '"a"', parent=0)], [space, item("import", '"a"')])) == [
+        ("reordered", "import", '"a"')]
+
+
+def test_outside_type_children_are_folded_but_not_namespace_children():
+    tree = [item("namespace", "n"), item("type", "T", scope="n", parent=0),
+            item("member", "a", scope="n::T", parent=1), item("member", "b", scope="n::T", parent=1),
+            item("access", "public", scope="n::T", parent=1)]
+    found = diff([], tree)
+    assert brief(found) == [("added", "namespace", "n"), ("added", "type", "T")]
+    assert found[0]["children"] == []
+    assert found[1]["children"] == [{"kind": "access", "label": "アクセス指定", "count": 1},
+                                    {"kind": "member", "label": "メンバ変数", "count": 2}]
+    assert brief(diff(tree, [])) == [("removed", "namespace", "n"), ("removed", "type", "T")]
+
+
+def test_outside_move_across_files():
+    old = {"a.cpp": [item("type", "T", "struct T"), item("member", "x", "int x", scope="T", parent=0),
+                     item("member", "y", "int y", scope="T", parent=0), item("import", '"q"', line=9)],
+           "b.cpp": []}
+    new = {"a.cpp": [], "b.cpp": [item("type", "T", "struct T"), item("member", "x", "int x", scope="T", parent=0),
+                                  item("member", "y", "long y", scope="T", parent=0, line=2),
+                                  item("import", '"q"', line=9)]}
+    changed = [*MODIFIED, ("modified", "b.cpp", "b.cpp")]
+    report = items_report(old, new, changed)
+    assert brief(changes(report, "a.cpp")) == [("removed", "import", '"q"')]
+    assert brief(changes(report, "b.cpp")) == [("moved", "type", "T"), ("changed", "member", "y"),
+                                               ("added", "import", '"q"')]
+    moved = changes(report, "b.cpp")[0]
+    assert (moved["before"]["path"], moved["after"]["path"]) == ("a.cpp", "b.cpp")
+    assert changes(report, "b.cpp")[1]["before"]["path"] == "a.cpp"
+    assert warned(report) == []
+    # 移動元に他の変更がなくても、警告にはしない
+    same = [item("constant", "K")]
+    report = items_report({"a.cpp": same, "b.cpp": []}, {"a.cpp": [], "b.cpp": same}, changed)
+    assert brief(changes(report, "b.cpp")) == [("moved", "constant", "K")] and changes(report, "a.cpp") == []
+    assert warned(report) == []
+
+
+def test_outside_added_and_removed_files_and_function_ids():
+    declaration = item("declaration", "F", function="game::Player::F")
+    report = items_report({}, {"a.cpp": [declaration]}, [("added", None, "a.cpp")],
+                          functions=((), [source()]))
+    assert brief(changes(report)) == [("added", "declaration", "F")]
+    assert changes(report)[0]["function_id"] == report["functions"][0]["id"] == "F001"
+    report = items_report({"a.cpp": [declaration]}, {}, [("deleted", "a.cpp", None)])
+    assert brief(changes(report)) == [("removed", "declaration", "F")] and changes(report)[0]["function_id"] is None
+    assert warned(report) == []
+
+
+def test_outside_without_items_keeps_the_warning():
+    units = {"a.cpp": {"a.cpp": "1"}}, {"a.cpp": {"a.cpp": "2"}}
+    for items in (({}, {}), ({"a.cpp": []}, {})):
+        report = report_for(*units, MODIFIED, outside=({"a.cpp": "1"}, {"a.cpp": "2"}), items=items)
+        assert warned(report) == [("outside_changed", "a.cpp")] and report["files"][0]["outside_changed"]
+
+
+def test_outside_difference_without_items_is_explained_by_a_function_or_warned():
+    same = {"a.cpp": [item("member", "x")]}
+    report = items_report(same, same)
+    assert warned(report) == [("outside_changed", "a.cpp")] and changes(report) == []
+    hidden = source(tokens="b", inactive=[{"start": 3, "end": 5, "shape": "s"}])
+    report = items_report(same, same, functions=([source(tokens="a")], [hidden]))
+    assert report["files"][0]["outside_changed"] is False and report["summary"]["outside_changed"] == 0
+    assert "outside_changed" not in [k for k, _ in warned(report)]
+
+
+def test_outside_items_are_limited_and_cut():
+    report = items_report({"a.cpp": []}, {"a.cpp": [item("variable", f"v{n}", line=n + 1) for n in range(503)]})
+    file = report["files"][0]
+    assert len(file["outside_changes"]) == 500 and file["outside_omitted"] == 3
+    assert report["summary"]["outside_items"] == 503
+    head = "x" * 500
+    found = diff([item("variable", "v", head + "OLD")], [item("variable", "v", head + "NEW")])[0]
+    before, after = found["before"]["text"], found["after"]["text"]
+    assert before.startswith("…") and before.endswith("OLD") and after.endswith("NEW") and len(after) <= 300
+    assert len(diff([], [item("variable", "v", head)])[0]["after"]["text"]) == 300
+
+
+def test_outside_items_are_validated():
+    for bad in ([item("member", "x", parent=0)], [{"kind": "member"}], [item("member", "x", line=-1)]):
+        with pytest.raises(FactsError):
+            diff([], bad)
+
+
+def test_config_pairing_by_fields_and_ambiguity():
+    before = parse_plan(plan_data([{"id": "U1", "key": "a", "config": "K1", "inputs": {}},
+                                   {"id": "U2", "key": "a", "config": "K2", "inputs": {}}],
+                                  configs=[{"id": "K1", "identity": "1", "fields": {"d": "A", "s": 1}},
+                                           {"id": "K2", "identity": "2", "fields": {"d": "B", "s": 1}}]))
+    after = parse_plan(plan_data([{"id": "U1", "key": "a", "config": "K1", "inputs": {}},
+                                  {"id": "U2", "key": "a", "config": "K2", "inputs": {}}],
+                                 configs=[{"id": "K1", "identity": "3", "fields": {"d": "B", "s": 2}},
+                                          {"id": "K2", "identity": "4", "fields": {"d": "A", "s": 2}}]))
+    old, new, undecided = contexts(before, after)
+    assert (old["U1"], old["U2"]) == (new["U2"], new["U1"]) and undecided == set()
+
+
+@pytest.mark.parametrize("shapes, expected", [({"K1": "1", "K2": "1"}, False), ({"K1": "1", "K2": "2"}, True)])
+def test_ambiguous_configs_with_different_shapes_are_warned(shapes, expected):
+    units = {"a.cpp@K1": ["a.cpp"], "a.cpp@K2": ["a.cpp"]}
+    report = report_for(units, units, MODIFIED, configs=({"K1": "1", "K2": "2"}, {"K1": "3", "K2": "4"}),
+                        outside=({"a.cpp": shapes}, {"a.cpp": shapes}))
+    message = "複数の構成の対応を決められず、関数外の比較が正しくないかもしれません"
+    assert (message in [w["message"] for w in report["warnings"]]) == expected
+
+
+def test_header_read_by_one_version_only_is_not_added():
+    header = [("modified", "a.cpp", "a.cpp"), ("modified", "h.h", "h.h")]
+    function_in_header = source("h.h")
+    for before, after, functions in (
+            ({"a.cpp": ["a.cpp"]}, {"a.cpp": ["a.cpp", "h.h"]}, ((), [function_in_header])),
+            ({"a.cpp": ["a.cpp", "h.h"]}, {"a.cpp": ["a.cpp"]}, ([function_in_header], ()))):
+        report = report_for(before, after, header, *functions)
+        assert (report["summary"]["added"], report["summary"]["removed"]) == (0, 0)
+        assert ("file_one_sided", "h.h") in warned(report)
+
+
+def two_files(old_a, old_b, new_a, new_b):
+    return items_report({"a.cpp": old_a, "b.cpp": old_b}, {"a.cpp": new_a, "b.cpp": new_b},
+                        [*MODIFIED, ("modified", "b.cpp", "b.cpp")])
+
+
+def ops(report, path):
+    return [(c["op"], c["name"]) for c in changes(report, path)]
+
+
+def test_outside_move_needs_the_same_scope_and_function():
+    report = two_files([item("variable", "v", scope="a")], [], [], [item("variable", "v", scope="b")])
+    assert ops(report, "a.cpp") == [("removed", "v")] and ops(report, "b.cpp") == [("added", "v")]
+    for key, expected in (("k1", "moved"), ("k2", "added")):
+        report = two_files([item("declaration", "f", function="k1")], [], [],
+                           [item("declaration", "f", function=key)])
+        assert ops(report, "b.cpp") == [(expected, "f")]
+
+
+def typed(scope, *members):
+    return [item("type", "T", "struct T", scope=scope)] + [
+        item("member", name, text, scope=f"{scope}::T", parent=0, line=n + 2)
+        for n, (name, text) in enumerate(members)]
+
+
+def test_outside_type_moves_between_scopes_only_with_similar_children():
+    similar = typed("a", ("hp", "int hp = 1"), ("x", "int x")), typed("b", ("hp", "int hp = 2"), ("y", "int y"))
+    report = two_files(similar[0], [], [], similar[1])
+    assert ops(report, "b.cpp") == [("moved", "T"), ("changed", "hp"), ("added", "y")] or \
+        set(ops(report, "b.cpp")) == {("moved", "T"), ("changed", "hp"), ("added", "y"), ("removed", "x")}
+    moved = changes(report, "b.cpp")[0]
+    assert (moved["before"]["scope"], moved["after"]["scope"], moved["scope"]) == ("a", "b", "b")
+    for old, new in ((typed("a", ("p", "int p"), ("q", "int q"), ("r", "int r")),
+                      typed("b", ("p", "int p"), ("s", "int s"), ("t", "int t"))),
+                     (typed("a"), typed("b"))):
+        report = two_files(old, [], [], new)
+        assert ops(report, "a.cpp") == [("removed", "T")] and ops(report, "b.cpp") == [("added", "T")]
+
+
+def test_outside_type_that_changed_scope_in_one_file_keeps_the_inner_changes():
+    found = diff(typed("a", ("hp", "int hp = 1")), typed("b", ("hp", "int hp = 2")))
+    assert [(c["op"], c["name"]) for c in found] == [("moved", "T"), ("changed", "hp")]
+    assert found[1]["before"]["text"] == "int hp = 1" and found[1]["after"]["text"] == "int hp = 2"
+
+
+def test_declarations_are_paired_by_function_before_order():
+    def declaration(kind, text):
+        return item("declaration", "f", text, function=kind)
+
+    found = diff([declaration("int", "f(int)"), declaration("float", "f(float)")],
+                 [declaration("float", "f(float) const"), declaration("int", "f(int) const")])
+    pairs = {(c["before"]["text"], c["after"]["text"]) for c in found if c["op"] == "changed"}
+    assert pairs == {("f(int)", "f(int) const"), ("f(float)", "f(float) const")}
+
+
+def test_outside_text_that_reads_the_same_is_marked():
+    head = "x" * 400
+    (found,) = diff([item("variable", "v", head, shape="1")], [item("variable", "v", head, shape="2")])
+    assert found["text_same"] is True and found["before"]["text"].startswith("xxx")
+    (found,) = diff([item("member", "v", access="public")], [item("member", "v", access="private")])
+    assert found["text_same"] is False
+    assert diff([], [item("member", "v")])[0]["text_same"] is False
+
+
+def test_configs_with_the_same_shape_and_different_items_are_undecided():
+    units = {"a.cpp@K1": {"a.cpp": "1"}, "a.cpp@K2": {"a.cpp": "1"}}
+    later = {"a.cpp@K1": {"a.cpp": "2"}, "a.cpp@K2": {"a.cpp": "2"}}
+    lists = {"a.cpp": {"K1": [item("member", "x")], "K2": [item("member", "y")]}}
+    report = report_for(units, later, MODIFIED, configs=({"K1": "1", "K2": "2"}, {"K1": "3", "K2": "4"}),
+                        outside=({"a.cpp": "1"}, {"a.cpp": "2"}), items=(lists, lists))
+    message = "複数の構成の対応を決められず、関数外の比較が正しくないかもしれません"
+    assert message in [w["message"] for w in report["warnings"]]
+
+
+def test_configs_of_a_renamed_unit_are_paired():
+    def plan(key):
+        units = [{"id": f"U{n}", "key": key, "config": f"K{n}", "inputs": {}} for n in (1, 2)]
+        return parse_plan(plan_data(units, configs=[{"id": f"K{n}", "identity": str(n)} for n in (1, 2)]))
+
+    old, new, undecided = contexts(plan("a"), plan("b"), {"a": "b"})
+    assert old == new and len(set(old.values())) == 2 and undecided == set()
+
+
+def test_outside_type_with_only_the_same_access_line_is_not_moved():
+    def body(scope, member):
+        return [item("type", "T", scope=scope), item("access", "public", scope=f"{scope}::T", parent=0, line=2),
+                item("member", member, scope=f"{scope}::T", parent=0, line=3)]
+    report = two_files(body("a", "x"), [], [], body("b", "y"))
+    assert ops(report, "a.cpp") == [("removed", "T")] and ops(report, "b.cpp") == [("added", "T")]

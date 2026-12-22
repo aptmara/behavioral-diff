@@ -1,12 +1,15 @@
 """Parse the requested translation units (in parallel processes) and collect facts."""
 
+import json
 import os
+import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
 import clang.cindex as ci
 
+from . import outside
 from .clangx import FUNCTION_KINDS, K, SCOPE_KINDS, skipped_ranges, top_level, type_name, usr
 from .function import FileContext, FunctionWalker, sha
 from .head import read_source, signature_parts, tokens_hash
@@ -30,13 +33,23 @@ def run(project, request, jobs):
         results = execute(tasks, precompile_specs(project, units, tasks, folder), max(1, jobs))
 
     out = {**project.header(), "units": [], "files": [], "functions": [], "declarations": []}
+    outsides, known = {}, {}  # many units read the same headers
     for unit, result in zip(units, results):
         ok = result["status"] == "ok"
         out["units"].append({"id": unit.id, "key": unit.key, "config": unit.config,
                              "status": result["status"], "diagnostics": result["diagnostics"]})
         if ok:
+            for file in result["files"]:
+                items = file.pop("items", None)
+                if items is not None:
+                    content = json.dumps(items, sort_keys=True)
+                    if content not in known:
+                        known[content] = f"O{len(known) + 1}"
+                        outsides[known[content]] = items
+                    file["outside"] = known[content]
             out["files"] += result["files"]
             out["functions"] += result["functions"]
+    out["outsides"] = outsides
     return out
 
 
@@ -239,7 +252,27 @@ class Unit:
         files = [{"path": rel, "unit": self.task["id"],
                   "outside_shape": self.context(rel).source.outside_shape(self.ranges[rel], self.inactive.get(rel, ()))}
                  for rel in sorted(self.wanted)]
+        self.add_items(files, declarations)
         return {"status": "ok", "diagnostics": [], "files": files, "functions": self.numbered()}
+
+    def add_items(self, files, declarations):
+        """What is outside the functions, item by item. A file where this fails is left without them."""
+        ranges = {}
+        try:
+            ranges = {rel: outside.bodies(self.context(rel).source, self.ranges[rel]) for rel in self.wanted}
+            found, failed = outside.collect(declarations, self.rel_of, self.wanted, ranges)
+        except Exception as error:
+            found, failed = {}, dict.fromkeys(self.wanted, f"{type(error).__name__}: {error}")
+        for file in files:
+            rel = file["path"]
+            try:
+                if rel not in failed:
+                    file["items"] = outside.build(self.context(rel).source, found[rel], ranges[rel],
+                                                  self.inactive.get(rel, ()), self.macros.get(rel, {}))
+                    continue
+            except Exception as error:
+                failed[rel] = f"{type(error).__name__}: {error}"
+            print(f"{rel}: no items outside functions ({failed[rel]})", file=sys.stderr)
 
     def inactive_of(self, rel, source, start, end):
         """The #if'ed out regions that begin in [start, end), and the preprocessor directives outside them.

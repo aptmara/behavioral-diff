@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import outside as items
 from .behavior import groups, passed, when_text
 from .declared import SAME_DISPLAY, inactive_text, signature_texts
 from .flowchart import NOTICE_KINDS, TRUNCATED_NOTE, guard_note, truncated_same
@@ -13,6 +14,7 @@ MAX_ROWS = 200
 MAX_CELL_CHANGES = 5
 MAX_DETAILS = 5
 MAX_FLOW_LINES = 80
+MAX_OUTSIDE = 60_000
 UNSUPPORTED = "現在は未対応"
 
 _ENTITIES = {"&": "&amp;", "<": "&lt;", ">": "&gt;", "|": "&#124;", "`": "&#96;", "$": "&#36;",
@@ -58,10 +60,27 @@ def has_missing(report: dict) -> bool:
                 or any(w["kind"] not in NOTICE_KINDS | {"config_changed"} for w in report["warnings"]))
 
 
+def outside_count(report: dict) -> int:
+    """関数の外の変更の件数。古い report.json にはない。"""
+    listed = sum(len(f.get("outside_changes") or []) + int(f.get("outside_omitted") or 0)
+                 for f in report.get("files") or [])
+    return max(int(report["summary"].get("outside_items", 0)), listed)
+
+
+def outside_text(report: dict) -> str:
+    """関数の変更がないという文に続ける、関数の外の変更の件数。"""
+    count = outside_count(report)
+    return f"関数の外の変更が {count}件あります。" if count else ""
+
+
 def empty_text(report: dict) -> str:
     """関数の変化が1件もないときの文。"""
+    outside = outside_text(report)
     if has_missing(report):
-        return "解析できた範囲で表示できる関数の変化はありません。欠落があるため、差分なしとは判断できません。"
+        return ("解析できた範囲で表示できる関数の変化はありません。欠落があるため、差分なしとは判断できません。"
+                + outside)
+    if outside:
+        return f"解析した範囲では、関数の構造差分は 0件です。{outside}"
     if report["summary"]["units_total"]:
         return "解析した範囲の構造差分は 0件です。"
     return "解析対象の変更はありません（対象なし）。"
@@ -198,11 +217,13 @@ def render_summary(report: dict) -> str:
     unclassified = summary.get("unclassified", 0)
     hidden = f" ｜ 分類できない変更 {unclassified}関数" if unclassified else ""
 
+    hidden_files = len({w.get("path") for w in report["warnings"] if w["kind"] == "outside_changed"})
     out = [f"## {escape(report['title'])}", "",
            f"**変更した関数 {summary['changed']} ｜ 新規関数 {summary['added']} ｜ "
            f"削除した関数 {summary['removed']}** ｜ 変更なし {summary['unchanged']}{hidden}", "",
            f"解析単位: 成功 {summary['units_ok']} / {summary['units_total']}（失敗 {summary['units_failed']}） ｜ "
-           f"未対応言語 {summary['unsupported_files']}ファイル ｜ 関数外・無効部分の未解析の変更 {summary['outside_changed']}ファイル", "",
+           f"未対応言語 {summary['unsupported_files']}ファイル ｜ 関数の外の変更 {outside_count(report)}件 ｜ "
+           f"関数外・無効部分の内訳のない変更 {hidden_files}ファイル", "",
            "> 静的解析によるコード構造の変化です。コードは実行していません（未実行）。"]
     if missing:
         lost = sum(w["kind"] not in NOTICE_KINDS for w in report["warnings"])
@@ -221,6 +242,7 @@ def render_summary(report: dict) -> str:
             out += ["", f"ほか {len(functions) - MAX_ROWS}件の関数は report.json を参照してください。"]
     else:
         out.append(empty_text(report))
+    out += ["", *items.markdown(report, comment_text, MAX_OUTSIDE)]
 
     for function in functions[:MAX_DETAILS]:
         if not function["flow"]:

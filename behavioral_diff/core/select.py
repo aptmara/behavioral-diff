@@ -33,13 +33,62 @@ def _by_key(plan: Plan) -> dict[str, list]:
     return groups
 
 
-def contexts(plan: Plan) -> dict[str, str]:
-    """版をまたいで同じ単位を指す名前。単位 id -> key（同じ key が複数なら順番を付ける）。"""
-    result = {}
-    for key, units in _by_key(plan).items():
-        for index, unit in enumerate(units):
-            result[unit.id] = key if len(units) == 1 else f"{key}#{index}"
-    return result
+def contexts(before: Plan | None, after: Plan | None, renames: dict | None = None) -> tuple[dict, dict, set]:
+    """版をまたいで同じ単位を指す名前。戻り値は (旧の 単位 id -> 名前, 新の 単位 id -> 名前, 対応を決められない名前)。
+
+    同じ key の単位が複数なら、構成の identity が同じもの、fields の一致する項目が多いもの、の順に組にする。
+    renames は改名した単位の 旧 key -> 新 key で、旧の単位は新 key として扱う。
+    """
+    groups: list[dict] = [{}, {}]
+    for side, plan, renamed in zip(groups, (before, after), (renames or {}, {})):
+        for unit in plan.units.values() if plan else ():
+            side.setdefault(renamed.get(unit.key, unit.key), []).append(unit)
+    names: list[dict] = [{}, {}]
+    undecided: set = set()
+    for key in sorted(groups[0].keys() | groups[1].keys()):
+        old, new = groups[0].get(key, []), groups[1].get(key, [])
+        if len(old) <= 1 and len(new) <= 1:
+            for side, units in zip(names, (old, new)):
+                side.update((unit.id, key) for unit in units)
+            continue
+        pairs, ambiguous = _pair(before, old, after, new)
+        for number, (a, b) in enumerate(pairs):
+            names[0][a.id] = names[1][b.id] = f"{key}#{number}"
+        for side, label, units in ((names[0], "before", old), (names[1], "after", new)):
+            for number, unit in enumerate(u for u in units if u.id not in side):
+                side[unit.id] = f"{key}#{label}{number}"
+        if ambiguous:  # 1つの同点は残りの組にも響くので、その key の単位をまとめて示す
+            undecided.update(side[u.id] for side, units in ((names[0], old), (names[1], new)) for u in units)
+    return names[0], names[1], undecided
+
+
+def _pair(before: Plan, old: list, after: Plan, new: list) -> tuple[list, bool]:
+    """(同じ key の単位の組, 同点で決めた組があるか)。"""
+    pairs, rest_old, rest_new = [], [], list(new)
+    for a in old:
+        identity = before.configs[a.config].identity
+        b = next((u for u in rest_new if after.configs[u.config].identity == identity), None)
+        if b is None:
+            rest_old.append(a)
+        else:
+            pairs.append((a, b))
+            rest_new.remove(b)
+
+    def score(i: int, j: int) -> int:
+        x, y = before.configs[rest_old[i].config].fields, after.configs[rest_new[j].config].fields
+        return sum(1 for name in x.keys() & y.keys() if x[name] == y[name])
+
+    scores = {(i, j): score(i, j) for i in range(len(rest_old)) for j in range(len(rest_new))}
+    ambiguous = False
+    free = dict(scores)
+    for (i, j), value in sorted(scores.items(), key=lambda item: (-item[1], item[0])):
+        if (i, j) not in free:
+            continue
+        if any(v == value and (x == i) != (y == j) for (x, y), v in free.items()):
+            ambiguous = True
+        pairs.append((rest_old[i], rest_new[j]))
+        free = {(x, y): v for (x, y), v in free.items() if x != i and y != j}
+    return pairs, ambiguous
 
 
 def _signature(plan: Plan, units: list) -> list:

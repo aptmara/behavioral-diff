@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import re
 
-from . import stories
+from . import outside, stories
 from .behavior import groups, passed, when_text
 from .declared import SAME_DISPLAY, inactive_text, signature_texts
 from .flowchart import NOTICE_KINDS, TRUNCATED_NOTE, truncated_same
 from .mermaid import MAX_CELLS, change_map, changes_flow, flow_chart
-from .summary_md import comment_text as _text, empty_text, has_missing
+from .summary_md import comment_text as _text, empty_text, has_missing, outside_count, outside_text
 
 MARKER = "<!-- behavioral-diff -->"
 MAX_LENGTH = 60_000  # GitHub の上限は 65,536 文字
@@ -291,10 +291,12 @@ def _unchanged_text(report: dict) -> str:
     numbers = "、".join(f"{title} {count}件" for match, title, _ in ONE_SIDED
                         if (count := sum(f["match"] == match for f in report["functions"])))
     unclassified = int(report["summary"].get("unclassified", 0))
+    also = outside_text(report)
+    also = "。" + also if also else ""
     if unclassified:
-        return f"表に出せる既存の関数の変更はありません（分類できない変更 {unclassified}関数があります）。{numbers}"
+        return f"表に出せる既存の関数の変更はありません（分類できない変更 {unclassified}関数があります）。{numbers}{also}"
     scope = "解析できた範囲では、" if has_missing(report) else ""
-    return f"{scope}既存の関数に変更はありません。{numbers}"
+    return f"{scope}既存の関数に変更はありません。{numbers}{also}"
 
 
 def _target(warning: dict) -> str:
@@ -362,10 +364,11 @@ def _head(report: dict) -> list:
     count = {key: int(summary.get(key, 0)) for key in (
         "changed", "added", "removed", "unclassified", "units_ok", "units_total", "units_failed", "unsupported_files")}
     hidden = f" ｜ 分類できない変更 {count['unclassified']}関数" if count["unclassified"] else ""
+    items = f" ｜ 関数の外の変更 {outside_count(report)}件" if outside_count(report) else ""
 
     head = [MARKER, "## Behavioral Diff", "",
             f"**変更した関数 {count['changed']} ｜ 新規関数 {count['added']} ｜ 削除した関数 {count['removed']}**"
-            f"{hidden} ｜ 解析できた単位 {count['units_ok']} / {count['units_total']}", ""]
+            f"{hidden}{items} ｜ 解析できた単位 {count['units_ok']} / {count['units_total']}", ""]
     warnings = _unchecked_warnings(report)
     if has_missing(report):
         number = len(warnings) or count["units_failed"] + count["unsupported_files"]
@@ -395,13 +398,15 @@ def render_comment(report: dict, run_url: str) -> str:
     footer = _comparison(report, run_url)
     listed = _listed(functions)
     unchecked = _unchecked(_unchecked_warnings(report))
+    fixed = _length(head + listed + unchecked + footer)
+    items = outside.markdown(report, _text, min(outside.MAX_LENGTH, (MAX_LENGTH - fixed) // 3))
     story = None
     if not functions:
         body = [empty_text(report), ""]
     elif all(map(_one_sided, functions)):
         body = [_unchanged_text(report), ""]
     else:
-        room = MAX_LENGTH - _length(head + listed + unchecked + footer)
+        room = MAX_LENGTH - fixed - _length(items)
         room -= _length(NO_MAP)
         # 一覧は図の長さに数えないので、先に空けておく
         targets = [f for f in functions if not _one_sided(f)]
@@ -419,8 +424,8 @@ def render_comment(report: dict, run_url: str) -> str:
         spare = min(MAX_CHARTS_LENGTH, room - _length(table) - CHART_TEXT)
         body = (_charts(functions, spare, drawn) if spare > MIN_CHARTS_LENGTH else few) + table
     if not story:
-        head += _map(functions, MAX_LENGTH - _length(head + body + listed + unchecked + footer))
-    text = _join(head + body + listed + unchecked + footer)
+        head += _map(functions, MAX_LENGTH - _length(head + body + items + listed + unchecked + footer))
+    text = _join(head + body + items + listed + unchecked + footer)
     return text if len(text) <= MAX_LENGTH else render_too_large(report, run_url)
 
 

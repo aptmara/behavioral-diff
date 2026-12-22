@@ -2,11 +2,15 @@ import json
 import shutil
 import subprocess
 import sys
+import time
+from bisect import bisect_left
 from pathlib import Path
 
 import pytest
 
-from behavioral_diff.adapters.cpp_clang import context, docs, extract, project
+from behavioral_diff.adapters.cpp_clang import context, docs, extract, outside as outside_module, project
+from behavioral_diff.adapters.cpp_clang.function import sha
+from behavioral_diff.adapters.cpp_clang.source import Source
 from behavioral_diff.adapters.process_analyzer import ProcessAnalyzer
 
 REPO = Path(__file__).resolve().parents[1]
@@ -765,7 +769,8 @@ def test_context_runs_as_a_process_without_compile_commands(tmp_path):
                                            ("元へ戻します", "元へ戻す"), ("更新を\n行います", "更新を 行う"),
                                            ("部品を作ります", "部品を作る"), ("状態を変えます", "状態を変える"),
                                            ("部品を破棄します", "部品を破棄"), ("お知らせします", "お知らせします"),
-                                           ("状態を空にします", "状態を空にする"), ("幕を薄くします", "幕を薄くする")])
+                                           ("状態を空にします", "状態を空にする"), ("幕を薄くします", "幕を薄くする"), ("結果を表示します", "結果を表示"),
+                                           ("値を検出します", "値を検出"), ("値を示します", "値を示す"), ("案を見直します", "案を見直す")])
 def test_context_doc_sentence_is_not_cut_in_the_middle_of_a_word(text, expected):
     assert docs.tidy(text) == expected
 
@@ -870,3 +875,299 @@ def test_context_does_not_say_undocumented_when_it_cannot_tell(tmp_path):
                         files={"a.h": header, "a.cpp": source})
     assert result["functions"]["F"]["changes"]["U1"]["undocumented"] == []
     assert result["functions"]["F"]["undocumented"] is True  # Q は定義が1つで、説明がないと言える
+
+
+# --- items outside functions -------------------------------------------------
+
+OUTSIDE_HEADER = r"""#ifndef SAMPLE_H
+#define SAMPLE_H
+#include "b.h" // 配列
+#define DECLARE(n) int n##_a; int n##_b;
+/** @brief ゲームの名前空間 */
+namespace game {
+template <class T, int N = 3> struct Box { T items[N]; };
+template <> struct Box<int, 1> { int one; };
+template <class T> using Ptr = T*;
+typedef struct { int z; } Zed, *ZedPtr;
+enum class Color { Red, Green = 2, Blue };
+int a = 1, *b, c[3] = {1, 2, 3};
+struct { int x; } pos;
+extern "C" { void cfunc(int); }
+DECLARE(q);
+#if 0
+int dead;
+#endif
+/// 移動する体
+class [[nodiscard]] Body {
+  friend class World;
+public:
+  Body() = default;
+  virtual void tick() = 0;
+  void inline_method() { speed = 1; };
+  float speed = 1.0f; ///< 速さ
+  class Inner {
+    int deep;
+  };
+private:
+  __declspec(align(16)) int aligned;
+  alignas(16) int aligned2;
+};
+static_assert(sizeof(int) == 4, "int");
+using namespace game;
+}  // namespace game
+#endif
+"""
+
+
+@pytest.fixture(scope="module")
+def outside_parsed(tmp_path_factory):
+    """(items, arguments of outside.assign) of a header read twice."""
+    root = tmp_path_factory.mktemp("items")
+    (root / "src").mkdir()
+    (root / "src" / "a.h").write_text(OUTSIDE_HEADER, encoding="utf-8", newline="\n")
+    (root / "src" / "b.h").write_text("", encoding="utf-8")
+    (root / "src" / "a.cpp").write_text('#include "a.h"\n#include "a.h"\n', encoding="utf-8")
+    database = root / "compile_commands.json"
+    database.write_text(json.dumps([{"directory": str(root), "file": str(root / "src" / "a.cpp"),
+                                     "arguments": ["clang-cl", "/std:c++20", "/c", str(root / "src" / "a.cpp")]}]),
+                        encoding="utf-8")
+    (root / "settings.json").write_text(json.dumps({"compile_commands": str(database)}), encoding="utf-8")
+    captured, real = {}, outside_module.build
+
+    def spy(source, *args):
+        if source.data.startswith(b"#ifndef"):
+            captured["arguments"] = (source, *args)
+        return real(source, *args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(outside_module, "build", spy)
+        proj = project.Project.load(str(root), str(root / "settings.json"))
+        result = extract.run(proj, {"units": ["U1"], "files": ["src/a.h"]}, 1)
+    assert result["units"][0]["status"] == "ok", result["units"][0]["diagnostics"]
+    (entry,) = [f for f in result["files"] if f["path"] == "src/a.h"]
+    return result["outsides"][entry["outside"]], captured["arguments"]
+
+
+def test_outside_items_of_each_kind(outside_parsed):
+    items, _ = outside_parsed
+    found = {(i["kind"], i["name"]): i for i in items}
+    for kind, name in [("import", '"b.h"'), ("macro", "DECLARE"), ("namespace", "game"), ("type", "Box"),
+                       ("type", "Box<int, 1>"), ("alias", "Ptr"), ("alias", "Zed, ZedPtr"), ("type", "Color"),
+                       ("constant", "Green"), ("variable", "a, b, c"), ("variable", "pos"),
+                       ("namespace", 'extern "C"'), ("declaration", "cfunc"), ("macro_use", "DECLARE"),
+                       ("inactive", ""), ("type", "Body"), ("declaration", "game::World"), ("access", "public"),
+                       ("declaration", "Body"), ("declaration", "tick"), ("member", "speed"), ("type", "Inner"),
+                       ("member", "deep"), ("member", "aligned"), ("member", "aligned2"), ("check", ""),
+                       ("directive", "")]:
+        assert (kind, name) in found, (kind, name)
+    speed = found["member", "speed"]
+    assert (speed["scope"], speed["access"], speed["doc"]) == ("game::Body", "public", "速さ")
+    assert speed["text"] == "float speed = 1.0f"
+    assert found["type", "Body"]["doc"] == "移動する体" and found["type", "Body"]["text"].endswith("class [[nodiscard]] Body")
+    assert found["namespace", "game"]["doc"] == "ゲームの名前空間"
+    assert found["member", "deep"]["access"] == "private"
+    assert found["constant", "Green"]["text"] == "Green = 2"
+    assert found["declaration", "cfunc"]["function"].startswith("c:")
+    assert found["member", "aligned"]["text"].startswith("__declspec")
+    for number, item in enumerate(items):  # parents come first
+        assert item["parent"] is None or item["parent"] < number
+    assert items[found["member", "deep"]["parent"]]["name"] == "Inner"
+
+
+def test_every_token_outside_functions_is_in_exactly_one_item(outside_parsed):
+    _, (source, declarations, ranges, inactive, macros) = outside_parsed
+    items, owners = outside_module.assign(source, declarations, ranges, inactive, macros)
+    inside = [any(start <= offset < end for start, end in ranges) for offset, _, _ in source.tokens]
+    assert [o is None for o in owners] == inside
+    for number, item in enumerate(items):
+        tokens = [t[2] for t, o in zip(source.tokens, owners) if o == number]
+        if item["kind"] == "constant" and tokens[-1] == b",":
+            tokens.pop()
+        assert tokens and item["shape"] == sha([t.decode("utf-8") for t in tokens])
+
+
+def test_a_comma_after_the_last_constant_is_not_part_of_it():
+    def items(text):
+        source = Source(text)
+        declarations = [outside_module.Declaration(text.index(n), text.index(n) + 1, "constant", n.decode())
+                        for n in (b"A", b"B") if n in text]
+        return {i["name"]: i["shape"] for i in outside_module.build(source, declarations, [])}
+
+    assert items(b"enum { A };")["A"] == items(b"enum { A, B };")["A"]
+
+
+def test_a_used_defaulted_function_is_still_a_declaration(tmp_path):
+    header = "struct K { int a; bool operator==(const K&) const = default; };\n"
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.h").write_text(header, encoding="utf-8", newline="\n")
+    for name, use in (("used.cpp", "bool same(K a, K b) { return a == b; }\n"), ("unused.cpp", "")):
+        (tmp_path / "src" / name).write_text('#include "a.h"\n' + use, encoding="utf-8")
+    database = tmp_path / "compile_commands.json"
+    database.write_text(json.dumps([{"directory": str(tmp_path), "file": str(tmp_path / "src" / name),
+                                     "arguments": ["clang-cl", "/std:c++20", "/c", str(tmp_path / "src" / name)]}
+                                    for name in ("used.cpp", "unused.cpp")]), encoding="utf-8")
+    (tmp_path / "settings.json").write_text(json.dumps({"compile_commands": str(database)}), encoding="utf-8")
+    proj = project.Project.load(str(tmp_path), str(tmp_path / "settings.json"))
+    result = extract.run(proj, {"units": [u.id for u in proj.units], "files": ["src/a.h"]}, 1)
+    assert [u["status"] for u in result["units"]] == ["ok", "ok"]
+    ids = {f["outside"] for f in result["files"] if f["path"] == "src/a.h"}
+    assert len(ids) == 1 and "declaration" in [i["kind"] for i in result["outsides"][ids.pop()]]
+
+
+HEADINGS_HEADER = """#pragma once
+namespace core { struct Context; }
+namespace game::hud::inner {
+using core::Context;
+using namespace core;
+// 球の速さに応じた回数
+constexpr float kSlow = 0.75f;
+constexpr float kFast = 8.0f;
+
+// 上限（秒。止まった直後のため）
+constexpr float kMax = 0.1f;
+/// 最初の値
+constexpr int kFirst = 1;
+constexpr int kSecond = 2;
+// 列の幅
+constexpr int kColumn = 3;
+constexpr int kIndent = 4; // 字下げ
+struct Panel { int x; };
+}
+"""
+
+
+def test_headings_forward_declarations_and_nested_namespaces(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.h").write_text(HEADINGS_HEADER, encoding="utf-8", newline="\n")
+    (tmp_path / "src" / "a.cpp").write_text('#include "a.h"\n', encoding="utf-8")
+    database = tmp_path / "compile_commands.json"
+    database.write_text(json.dumps([{"directory": str(tmp_path), "file": str(tmp_path / "src" / "a.cpp"),
+                                     "arguments": ["clang-cl", "/std:c++20", "/c", str(tmp_path / "src" / "a.cpp")]}]),
+                        encoding="utf-8")
+    (tmp_path / "settings.json").write_text(json.dumps({"compile_commands": str(database)}), encoding="utf-8")
+    proj = project.Project.load(str(tmp_path), str(tmp_path / "settings.json"))
+    result = extract.run(proj, {"units": ["U1"], "files": ["src/a.h"]}, 1)
+    items = next(result["outsides"][f["outside"]] for f in result["files"] if f["path"] == "src/a.h")
+    assert [(i["kind"], i["name"]) for i in items[:6]] == [
+        ("directive", ""), ("namespace", "core"), ("forward", "Context"), ("namespace", "game::hud::inner"),
+        ("using", "Context"), ("using", "core")]
+    assert items[3]["text"] == "namespace game::hud::inner"
+    found = {i["name"]: i for i in items}
+    assert found["Panel"]["scope"] == "game::hud::inner" and items[found["Panel"]["parent"]] is items[3]
+    assert {n: i.get("doc") for n, i in found.items() if n.startswith("k")} == {
+        "kSlow": None, "kFast": None, "kMax": "上限", "kFirst": "最初の値", "kSecond": None,
+        "kColumn": "列の幅", "kIndent": "字下げ"}
+
+
+def header_items(tmp_path, header):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.h").write_text(header, encoding="utf-8", newline="\n")
+    (tmp_path / "src" / "a.cpp").write_text('#include "a.h"\n', encoding="utf-8")
+    database = tmp_path / "compile_commands.json"
+    database.write_text(json.dumps([{"directory": str(tmp_path), "file": str(tmp_path / "src" / "a.cpp"),
+                                     "arguments": ["clang-cl", "/std:c++20", "/c", str(tmp_path / "src" / "a.cpp")]}]),
+                        encoding="utf-8")
+    (tmp_path / "settings.json").write_text(json.dumps({"compile_commands": str(database)}), encoding="utf-8")
+    proj = project.Project.load(str(tmp_path), str(tmp_path / "settings.json"))
+    result = extract.run(proj, {"units": ["U1"], "files": ["src/a.h"]}, 1)
+    assert result["units"][0]["status"] == "ok", result["units"][0]["diagnostics"]
+    return next(result["outsides"][f["outside"]] for f in result["files"] if f["path"] == "src/a.h")
+
+
+COMMENTS_HEADER = """struct S {
+  int a; /**< あ */
+  int b; /*!< い */
+  int c;
+  int d; // 上の行の続き
+         // 二行目
+  int e;
+  // 一行目
+  int f;  // fの末尾
+  int g;
+  // 前の見出し
+  int h; // hの末尾
+  /// 正式な説明
+  int i;
+  // 無効にした行: int old;
+  int j;
+  // NOLINTNEXTLINE(readability)
+  int k;
+  // clang-format off
+  int l;
+  // 次の行は説明
+  int m;
+  // NOLINT
+  int n;
+  // 説明の行
+  // clang-tidy の指示
+  int o;
+};
+// 別名の見出し
+using A1 = int;
+using A2 = int;
+// マクロの見出し
+#define M1 1
+#define M2 2
+// 宣言の見出し
+void f1();
+void f2();
+"""
+
+
+@pytest.fixture(scope="module")
+def commented(tmp_path_factory):
+    return {i["name"]: i.get("doc") for i in header_items(tmp_path_factory.mktemp("comments"), COMMENTS_HEADER)}
+
+
+def test_trailing_block_comments_belong_to_their_line(commented):
+    assert (commented["a"], commented["b"], commented["c"]) == ("あ", "い", None)
+
+
+def test_continuation_of_a_trailing_comment_is_not_the_next_description(commented):
+    assert commented["e"] is None and commented["d"] == "上の行の続き"
+
+
+def test_trailing_comment_wins_over_a_plain_comment_above_a_group(commented):
+    assert (commented["f"], commented["g"]) == ("fの末尾", None)
+    assert commented["h"] == "hの末尾" and commented["i"] == "正式な説明"
+
+
+@pytest.mark.parametrize("name, doc", [("j", None), ("k", None), ("l", None), ("m", "次の行は説明"), ("n", None),
+                                       ("o", "説明の行")])
+def test_commented_out_code_and_tool_directives_are_no_description(commented, name, doc):
+    assert commented[name] == doc
+
+
+@pytest.mark.parametrize("name", ["A1", "M1", "f1"])
+def test_a_heading_over_aliases_macros_and_declarations_is_dropped(commented, name):
+    assert commented[name] is None
+
+
+def test_long_names_and_docs_are_cut(tmp_path):
+    name = "n" * 600
+    items = header_items(tmp_path, "// " + "あ" * 400 + f"\nint {name};\n")
+    (item,) = [i for i in items if i["kind"] == "variable"]
+    assert len(item["name"]) == 500 and len(item["doc"]) == 300 and len(item["text"]) == 604
+
+
+def test_a_namespace_opened_by_a_macro_shows_what_is_before_its_first_child():
+    text = b"NS_BEGIN(x)\nstruct S { int a; };\nNS_END\n"
+    source = Source(text)
+    declarations = [outside_module.Declaration(0, text.index(b"NS_END") + 6, "namespace", "x"),
+                    outside_module.Declaration(text.index(b"struct"), text.index(b"};") + 1, "type", "S", "x")]
+    items = outside_module.build(source, declarations, [])
+    assert next(i for i in items if i["kind"] == "namespace")["text"] == "NS_BEGIN(x)"
+
+
+def test_many_macro_calls_do_not_make_the_ranges_quadratic():
+    count = 30_000
+    text = b"M()\n" * count + b"int x;\n" * count
+    source = Source(text)
+    macros = {4 * n: (4 * n + 3, False, None) for n in range(count)}
+    declarations = [outside_module.Declaration(4 * count + 7 * n, 4 * count + 7 * n + 5, "variable", "x")
+                    for n in range(count)]
+    hidden = [False] * len(source.tokens)
+    started = time.perf_counter()
+    outside_module.prepare(source, declarations, macros, hidden, hidden,
+                           lambda offset: bisect_left(source.starts, offset))
+    assert time.perf_counter() - started < 30

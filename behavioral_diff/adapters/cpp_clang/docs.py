@@ -32,7 +32,10 @@ ENDING = re.compile(f"(?:{'|'.join(sorted(ENDINGS, key=len, reverse=True))})ま�
 def plain_ending(text: str) -> str:
     """説明の語尾をそろえる。"""
     text = re.sub(r"行います$", "行う", text)
-    text = ENDING.sub(lambda m: ENDINGS[m[0].removesuffix("ます")], text)
+    found = ENDING.search(text)
+    # 「表示します」「検出します」は、「示す」「出す」ではなく熟語。「見直す」「見渡す」は動詞
+    if found and not re.search(r"(?<!見)(?<=[一-龥])[一-龥]します$", text):
+        text = text[:found.start()] + ENDINGS[found[0].removesuffix("ます")]
     # 「初期化します」は「初期化」にする。漢字・カタカナ2文字以上の熟語のときだけ
     return re.sub(r"(?<=[一-龥ァ-ヶー]{2})します$", "", text)
 

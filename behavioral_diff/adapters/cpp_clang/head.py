@@ -50,8 +50,13 @@ def closing_angle(tokens, i):
 def function_range(source, cursor):
     """Offsets of the definition, including the attributes written before it."""
     span = Span(cursor)
+    return attribute_start(source, span.start), span.end
+
+
+def attribute_start(source, start):
+    """`start`, moved back over the attributes written before it."""
     tokens = source.tokens
-    i = bisect_left(source.starts, span.start)
+    i = bisect_left(source.starts, start)
     while i > 0:
         last = tokens[i - 1][2]
         if last not in (b"]", b")"):
@@ -68,7 +73,7 @@ def function_range(source, cursor):
             i = j - 1
         else:
             break
-    return (min(span.start, tokens[i][0]) if i < len(tokens) else span.start), span.end
+    return min(start, tokens[i][0]) if i < len(tokens) else start
 
 
 def tokens_hash(source, cursor):

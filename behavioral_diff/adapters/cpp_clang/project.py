@@ -13,6 +13,8 @@ from . import NAME, VERSION
 
 LABELS = {
     "state": "メンバ変数",
+    "outside_import": "include",
+    "outside_check": "static_assert",
     "build_condition": "コンパイル条件",
     "state_note": "静的解析で検出した範囲。ポインタや参照経由は漏れる場合があります",
 }

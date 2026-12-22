@@ -28,6 +28,7 @@ MAX_PAGES = 100
 MAX_FUNCTIONS = 2_000
 MAX_NODES = 200_000
 MAX_INACTIVE = 10_000
+MAX_OUTSIDE = 50_000
 ATTEMPTS = 4
 MAX_WAIT = 20
 TIMEOUT = 60
@@ -198,6 +199,49 @@ def _check_node(node, total: list) -> None:
         _check_node(child, total)
 
 
+def _check_outside_side(side) -> None:
+    if side is None:
+        return
+    _need(isinstance(side, dict) and all(isinstance(side.get(k), str) for k in ("path", "text", "label"))
+          and _is_int(side.get("line")) and _is_int(side.get("end_line"))
+          and isinstance(side.get("access"), (str, type(None))) and isinstance(side.get("scope", ""), str),
+          "outside_changes")
+
+
+def _check_outside(files) -> None:
+    """関数の外の変更。古い report.json にはない。"""
+    _need(isinstance(files, list), "files")
+    total = 0
+    for file in files:
+        _need(isinstance(file, dict), "files")
+        changes = file.get("outside_changes", [])
+        _need(isinstance(changes, list) and _is_int(file.get("outside_omitted", 0)), "outside_changes")
+        if changes or file.get("outside_omitted"):
+            _need(isinstance(file.get("path"), str) and isinstance(file.get("status"), str), "files")
+        total += len(changes)
+        if total > MAX_OUTSIDE:
+            raise TooLarge
+        for change in changes:
+            _need(isinstance(change, dict)
+                  and all(isinstance(change.get(k), str) for k in ("op", "kind", "label", "scope", "name"))
+                  and all(isinstance(change.get(k), (str, type(None))) for k in ("doc", "scope_doc", "function_id")),
+                  "outside_changes")
+            children = change.get("children")
+            _need(isinstance(children, list) and all(
+                isinstance(c, dict) and isinstance(c.get("kind"), str) and isinstance(c.get("label"), str)
+                and _is_int(c.get("count")) for c in children), "outside_changes")
+            total += len(children)
+            if total > MAX_OUTSIDE:
+                raise TooLarge
+            _need(isinstance(change.get("text_same", False), bool), "outside_changes")
+            for side in ("before", "after"):
+                _need(side in change, "outside_changes")
+                _check_outside_side(change[side])
+            _need(change["op"] in ("added", "removed", "changed", "moved", "reordered")
+                  and (change["before"] is None) == (change["op"] == "added")
+                  and (change["after"] is None) == (change["op"] == "removed"), "outside_changes")
+
+
 def check_report(report, head_sha: str) -> None:
     """描画に使う項目の型と、対象のコミットを確かめる。"""
     _need(isinstance(report, dict) and report.get("schema") == 1, "schema")
@@ -205,7 +249,8 @@ def check_report(report, head_sha: str) -> None:
     _need(isinstance(comparison, dict) and comparison.get("after") == head_sha, "comparison.after")
     _need(isinstance(comparison.get("before"), str), "comparison.before")
     _need(isinstance(summary, dict) and all(_is_int(summary.get(k)) for k in COUNTS), "summary")
-    _need(_is_int(summary.get("unclassified", 0)), "summary")
+    _need(_is_int(summary.get("unclassified", 0)) and _is_int(summary.get("outside_items", 0)), "summary")
+    _check_outside(report.get("files", []))
     _need(isinstance(report.get("warnings"), list), "warnings")
     for warning in report["warnings"]:
         _need(isinstance(warning, dict) and isinstance(warning.get("kind"), str)

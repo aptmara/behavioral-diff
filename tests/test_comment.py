@@ -1499,3 +1499,53 @@ def test_story_leaves_room_for_the_buttons_under_the_last_column():
     assert "n4 ~~~ space" in deep and deep.count("~~~") == 1 and "style space fill:none,stroke:none" in deep
     assert chart(*((i, i + 1) for i in range(1, 9))).count("#160;") == 8
     assert "space" in chart((1, 2), (2, 3), (3, 1))  # 循環があっても終わる
+
+
+def outside_change(**over):
+    side = {"path": "a.h", "line": 1, "end_line": 1, "text": "int x", "access": None, "label": "メンバ変数"}
+    return {"op": "added", "kind": "member", "label": "メンバ変数", "scope": "T", "name": "x", "doc": None,
+            "function_id": None, "children": [], "before": None, "after": side, **over}
+
+
+def with_outside(*entries, **summary):
+    value = report(**summary)
+    value["files"] = [{"path": "a.h", "status": "modified", "outside_changes": list(entries), "outside_omitted": 0}]
+    return value
+
+
+def test_outside_changes_are_checked():
+    comment.check_report(with_outside(outside_change(children=[{"kind": "member", "label": "x", "count": 2}]),
+                                      outside_items=1), HEAD)
+    old = report()  # 古い report.json には項目がない
+    old["files"] = [{"path": "a.h"}]
+    comment.check_report(old, HEAD)
+    for bad in (outside_change(name=1), outside_change(children=None), outside_change(after={"path": "a.h"}),
+                outside_change(function_id=2), "text"):
+        with pytest.raises(ValueError):
+            comment.check_report(with_outside(bad), HEAD)
+    for key in ("path", "status"):
+        broken = with_outside(outside_change())
+        broken["files"][0][key] = ["x"]
+        with pytest.raises(ValueError):
+            comment.check_report(broken, HEAD)
+    with pytest.raises(ValueError):
+        comment.check_report(with_outside(outside_items="1"), HEAD)
+    with pytest.raises(comment.TooLarge):
+        comment.check_report(with_outside(*[outside_change()] * 50_001), HEAD)
+
+
+def test_outside_change_shapes_are_checked():
+    side = outside_change()["after"]
+    good = [outside_change(op=op, before=side) for op in ("changed", "moved", "reordered")]
+    good += [outside_change(op="removed", before=side, after=None), outside_change(text_same=True),
+             outside_change(after={**side, "scope": "a"})]
+    for entry in good:
+        comment.check_report(with_outside(entry), HEAD)
+    for bad in (outside_change(op="copied"), outside_change(before=side), outside_change(op="removed"),
+                outside_change(op="changed"), outside_change(op="moved", after=None, before=side),
+                outside_change(text_same="yes"), outside_change(after={**side, "scope": 1})):
+        with pytest.raises(ValueError):
+            comment.check_report(with_outside(bad), HEAD)
+    children = [{"kind": "member", "label": "x", "count": 1}] * 25_000
+    with pytest.raises(comment.TooLarge):
+        comment.check_report(with_outside(outside_change(children=children), outside_change(children=children)), HEAD)

@@ -134,7 +134,9 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 ```json
 {
   "units": [{"id":"U1","key":"src/a.cpp","config":"K1","status":"ok","diagnostics":[]}],
-  "files": [{"path":"src/a.cpp","unit":"U1","outside_shape":"hash"}],
+  "files": [{"path":"src/a.cpp","unit":"U1","outside_shape":"hash","outside":"O1"}],
+  "outsides": {"O1":[{"kind":"member","name":"speed","scope":"game::Player","text":"float speed = 1.0f","shape":"hash",
+                      "line":12,"end_line":12,"parent":null,"access":"private","doc":"移動速度"}]},
   "functions": [{
     "key":"opaque", "scope":"game::Player", "name":"CanJump", "display":"game::Player::CanJump(int, bool)",
     "unit":"U1", "range":{"path":"src/a.cpp","start":27,"end":40}, "signature_shape":"hash",
@@ -155,6 +157,21 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 - 同じヘッダーの関数は、使った単位ごとに重複して出してよい。集約は核が行う。
 - `mode` は `read`、`write`、`readwrite`。
 - `tokens` は任意の文字列で、関数の範囲の字句列のハッシュ（空白とコメントは含まない）。新旧で対応した関数のシグネチャと flow に差がなく、両方に `tokens` があって値が違うときは「変更なし」にせず、`unclassified_changed` の警告を出す。
+
+### outsides（関数の外の項目）
+
+任意。出さないアダプタは `outsides` と `files[].outside` を省く。関数定義の範囲の外にある字句（コメントと空白以外）を、ちょうど1つの項目に割り当てる。
+
+- 項目は `{"kind","name","scope","text","shape","line","end_line","parent","access","doc","function"}`。`access`、`doc`、`function` は任意。
+- `parent` は同じ一覧の中の親の番号か null（親は子より前）。並びは開始位置の順。
+- `text` は表示用（コメントなし、空白1つ、最大8000文字（`doc` は300文字、`name` は500文字まで））。入れ物（`namespace`、`type`）は `{` の手前まで（マクロで開閉する名前空間は、最初の子の手前まで）、子の範囲は `{…}`。末尾の `;` `,` は含めない。
+- `shape` は、その項目が自分で持つ字句だけのハッシュ（子の字句は含めない）。`access` は含めない。列挙子の後の `,` は項目に入れるが `shape` には入れない。
+- `access` はクラスのメンバーだけの `public`、`protected`、`private`。
+- `doc` はソースのコメントから取れたときだけ（直前の行のコメント、または同じ行の末尾のコメント。`//` の1つのコメントの下に、同じ種類の説明のない宣言が空行なしで続くときは、全体の見出しかもしれないので使わない。`@file`、文字のない区切り線、前の宣言の末尾コメントとその続きの行、`;` `{` `}` で終わる行、NOLINT・clang-format・clang-tidy の指示は使わない。複数の宣言の見出しらしいコメントは、末尾コメントがあればそちらを使う）。
+- `function` は `declaration` だけ。`functions[].key` と同じ作り方（`requires` は付けない）。
+- `kind`: `import`、`macro`（`#define` `#undef`）、`directive`（ほかの指示行）、`inactive`（今の構成で無効な領域。中の指示行も含む）、`namespace`（`extern "C"` も。`namespace a::b` は1件）、`type`（定義）、`forward`（型の前方宣言）、`member`、`constant`（列挙子）、`variable`、`alias`、`using`（using 宣言、using namespace、名前空間の別名）、`declaration`（本体のない関数の宣言。`= default` `= delete` `= 0`、friend も）、`access`、`check`（static_assert）、`macro_use`（宣言の位置のマクロの呼び出し）、`other`。核は知らない `kind` を `other` として扱う。
+- C++ アダプタは同じ内容の一覧を `O1` などの1つにまとめる。項目を作れなかったファイルは `outside` を付けず、標準エラーに1行出す。
+- C++ アダプタは `plan` の `labels` に `outside_<kind>` を入れて、表示の名前を差し替える（`include`、`static_assert`）。
 
 ### nodes（文の木）
 
@@ -178,6 +195,13 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 
 複合文の波かっこ自体は節にしない。
 
+### 関数の外の変更の一覧（PR コメント・`summary.md`・`index.html`）
+
+- `outside_changes` を、ファイルと所属（`scope`）ごとに、変更前を `-`、変更後を `+` の行で並べる。PR コメントと `summary.md` は diff のコードブロック、`index.html` は行番号の付いた一覧。順番の変化は名前だけを並べる。
+- PR コメントと `summary.md` では、`import`・`namespace`・`using`・`forward`・`access` の追加・削除・移動・並び順の変化と、追加（削除）したファイルにある追加（削除）の `directive` は、行にせず種類ごとの件数にする（8件までは名前も書く）。`function_id` が `functions` の追加・削除した関数を指す宣言も件数だけにする。`index.html` には全部を並べる。
+- 1つの所属で40件を超えた分と、長さ（PR コメントは12,000文字まで）に入らない分は、種類ごとの件数を書く（所属の単位で落とさず、入る件数まで減らす）。`outside_omitted`、`kind` が `other` の件数、表示した範囲では同じに見える変更も、その旨を書く。
+- 追加・削除したファイルでは、`op` がすべて同じなら「関数の外の中身はすべて追加（削除）」、違うものや、ほかのファイルへ移動したものがあればその件数を書く。`outside_omitted` があれば「すべて」とは書かない。
+
 ### 流れの図（PR コメント）
 
 - 1つの変更を、呼び出し元 → 関数（ソースの説明つき）→ くり返し・条件 → 赤（変更前）と緑（変更後）の順の1枚にする。色は赤・緑・白だけで、凡例は1行。
@@ -197,14 +221,18 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
   "title": "変更の題名",
   "comparison": {"before":"sha","after":"sha","before_label":"","after_label":"","repo_url":null},
   "adapters": [{"name":"cpp-clang","version":"0.1.0","language":"C++","facts_schema":1,"capabilities":[],"labels":{}}],
-  "summary": {"changed":3,"added":1,"removed":0,"unchanged":40,"unclassified":0,"units_total":5,"units_ok":4,"units_failed":1,"unsupported_files":0,"outside_changed":1},
+  "summary": {"changed":3,"added":1,"removed":0,"unchanged":40,"unclassified":0,"units_total":5,"units_ok":4,"units_failed":1,"unsupported_files":0,"outside_changed":1,"outside_items":1},
   "warnings": [{"kind":"unit_failed","path":"src/b.cpp","message":"解析できませんでした","detail":"最初の診断"}],
   "files": [{
     "path":"src/a.cpp","status":"modified","analyzed":true,"lines":{"added":31,"removed":8},
     "functions":["F001"],
     "unchanged_functions":[{"display":"game::Player::Tick()","short_name":"Tick","line":80}],
     "unclassified_functions":[],
-    "outside_changed":false
+    "outside_changed":false, "outside_omitted":0,
+    "outside_changes":[{"op":"changed","kind":"member","label":"メンバ変数","scope":"game::Player","name":"speed",
+      "scope_doc":"操作するプレイヤー","doc":"移動速度","function_id":null,"children":[],"text_same":false,
+      "before":{"path":"src/a.h","line":12,"end_line":12,"text":"float speed = 1.0f","access":"private","label":"メンバ変数","scope":"game::Player"},
+      "after":{"path":"src/a.h","line":12,"end_line":12,"text":"float speed = 2.0f","access":"private","label":"メンバ変数","scope":"game::Player"}}]
   }],
   "functions": [{
     "id":"F001","adapter":"cpp-clang","display":"game::Player::CanJump(int, bool)","short_name":"Player::CanJump",
@@ -241,15 +269,18 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 - `configs`（最上位）: `{id, adapter, before, after}`。`functions.configs` の参照先。
 - `unresolved_accesses` の要素は、どちらの版にあるかを `side`（`before`・`after` の配列）で持つ。
 - `match`: same_signature、signature_changed、added、removed、ambiguous。added と removed では、ない側の `before`・`after`・`branches` の値を null にする。
-- `warnings.kind`: unit_failed、before_failed、unsupported_language、config_changed、outside_changed、unresolved_file、outside_unknown、input_unchecked、unit_one_sided、unclassified_changed、not_analyzed、context_failed。
+- `warnings.kind`: unit_failed、before_failed、unsupported_language、config_changed、outside_changed、unresolved_file、outside_unknown、input_unchecked、unit_one_sided、file_one_sided、unclassified_changed、not_analyzed、context_failed。
   - `context_failed`: 流れの図の材料を作れなかった。比較の結果は欠けていないので、「未確認の範囲」と欠落の判定には数えない。PR コメントには「変更の流れの図は作れませんでした（理由）」の1行を出す。
-  - `outside_changed`: 関数外、または今の構成で無効な部分（C++の無効な `#if` 側など）の変更。追加・削除されたファイルは、ある側の `outside_shape` があれば出す。
+  - `outside_changed`: 関数外、または今の構成で無効な部分（C++の無効な `#if` 側など）の変更で、内訳を示せないもの。追加・削除されたファイルは、ある側の `outside_shape` があれば出す。比べた組のどれかに項目のない版があるファイルは出す。項目のあるファイルは出さない（内訳は `outside_changes`）。ただし `outside_shape` が違うのに項目の差がないときは、違いは関数の中の無効な部分にある。そのファイルに `inactive_changes` のある関数、分類できない関数、追加・削除の関数があれば何も出さず `outside_changed` は false、なければ出す。
   - `outside_unknown`: 新旧にパスがあるのに `outside_shape` が片方にしかなく、関数外を比較できない。解析の失敗を示したファイルには重ねない。
+  - `outside_unknown` は、同じ `key` の単位が複数の構成にあり、対応を `identity` と `fields` で決められず、そのファイルの `outside_shape` が構成で違う場合にも出す（message が違う）。
+  - `file_one_sided`: ファイルは両版にある（改名を含む）のに、相手の版ではどの単位も読み込んでいないファイルの関数。追加・削除に数えず、ファイルごとに1件（`detail` は件数と最大20の名前）。相手の版の解析の失敗で読めなかった場合は出さず、数えもしない。
   - `input_unchecked`: 選んだ単位の `inputs` に、新旧で内容が違うか片方の版にしかないパスがあり、`files` にも他の警告にも現れない（Git の差分に出ない作業ツリーの変更、対象外の拡張子、生成ヘッダーなど）。内容が同じ改名は除く。件数が多くても種類ごとに1件にまとめる。`path` は1件のときだけ。
   - `unresolved_file`: 変更ファイルを使う解析単位が見つからない。また、解析できた単位の `inputs` には新旧どちらかのパスがあるのに、どちらの版の `files` にも現れない（無効な `#ifdef` の中でだけ include されるヘッダーなど）。変更前か変更後の全体が解析できない場合と、そのファイルを入力に持つ単位がすべて失敗した場合は、この警告を重ねない。`files[].analyzed` は、存在する版のすべてで `files` に現れる場合だけ true。
   - `unit_one_sided`: ファイルは両版にあるのに、片方の版の plan にしか解析単位がない。その単位だけから来た関数は追加・削除に数えない。版ごとに1件にまとめる。
   - `unclassified_changed`: 関数内に分類できない変更がある（`tokens` の項）。`path` は変更後、`detail` は関数の `display`。同じ関数は1件。その関数は `summary.unchanged` と `unchanged_functions` に含めず、`summary.unclassified` と `files[].unclassified_functions` に入れる。別の構成で変更した関数に数えたものも、この件数に含むことがある。`inactive_changes` が空でない場合は、`message` をプリプロセッサの行か無効な部分の変更の文にする。
 - 改名された解析単位（Git の改名で `key` が変わったもの）は、新旧で同じ単位として失敗の判定と件数に使う。
+- `files[].outside_changes`: 関数の外の項目の差。`op` は added、removed、changed、moved、reordered。同じ親の下の順序の変化（別の親の下へ移ったものも）を reordered にする。追加・削除された `type` の子は1件にまとめ、`children`（`{kind,label,count}`）に数える。`namespace` はまとめない。`before`・`after` は added なら `after` だけ、removed なら `before` だけ、ほかは両方。各側の `scope` はその版の所属。`text` は最大300文字で、長いときは新旧の違う所が見えるように前を `…` で切る（切る前の text が同じなら先頭から）。`text_same` は、changed で新旧の `text`、`access`、`label` が同じとき true（違いは表示した範囲の外）。`scope_doc` は囲んでいる型の説明。`function_id` は、`declaration` の added・removed で同じ関数が `functions` で added・removed のときの id。並びは変更後（なければ変更前）の行の順で、1ファイル500件を超えた分は `outside_omitted`。`summary.outside_items` は省いた分を含む全件数。`outside_shape` が違うファイルだけに出す。 moved は、別のファイルの削除と追加で `kind`・`scope`・`name`（`declaration` は `function` も）が同じ組が1つずつのとき。`type` だけは、直接の子の (`kind`,`name`) が1つ以上あり共通が両側とも半分以上なら、`scope` が違ってもよい（同じファイルの中でも）。移動した項目の中の違いは別の件として出す。
 - 同じ `key` の関数が複数の構成にある場合は、同じ解析単位の中で、構成の `identity` が一致するもの、内容が完全に一致するもの、順番、の優先で組にする。
 - `changes.kind`: `<節のkind>_<added|removed|changed>`。`context` は変更点を囲む条件の文を外側から並べる。slot が `lambda` の子には、親の条件を `context` に足さない。追加・削除は最上位の節だけを1件とし、`"descendants"` に子孫の追加・削除された文の数を付ける（`moved` の文は数えない）。囲まれた、または囲みが外れた既存の文の数は `"moved"` に付ける。
 - `files` はGitで変更されたファイルのうち対応する拡張子のもの。変更関数の並びは、条件・経路の変更、その他、行番号の順。

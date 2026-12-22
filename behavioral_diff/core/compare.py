@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
+from . import outside as items_outside
 from . import treediff
 from .changes import build_changes
 from .facts import Extract, Plan, is_safe_path
@@ -91,10 +92,9 @@ def short_name(scope: str, name: str) -> str:
     return f"{parts[-1]}::{name}" if parts else name
 
 
-def _instances(side: _Side):
+def _instances(side: _Side, names: dict):
     if side.extract is None:
         return []
-    names = contexts(side.plan)
     result = []
     for function in side.extract.functions:
         unit = side.plan.units[function.unit]
@@ -105,16 +105,18 @@ def _instances(side: _Side):
     return result
 
 
-def _outside(before: _Side, after: _Side, old_path: str | None, new_path: str | None) -> str | None:
-    """関数外の比較結果。"changed"（変更あり）、"unknown"（比較できない）、None。"""
-    def shapes(side: _Side, path: str | None) -> dict:
-        if side.extract is None or path is None:
-            return {}
-        names = contexts(side.plan)
-        return {names[f.unit]: f.outside_shape for f in side.extract.files
-                if f.path == path and side.plan.units[f.unit].key in side.ok}
+def _file_facts(side: _Side, names: dict, path: str | None) -> dict:
+    """構成の名前 -> そのファイルの事実。"""
+    if side.extract is None or path is None:
+        return {}
+    return {names[f.unit]: f for f in side.extract.files
+            if f.path == path and side.plan.units[f.unit].key in side.ok}
 
-    old, new = shapes(before, old_path), shapes(after, new_path)
+
+def _outside(before_facts: dict, after_facts: dict, old_path: str | None, new_path: str | None) -> str | None:
+    """関数外の比較結果。"changed"（変更あり）、"unknown"（比較できない）、None。"""
+    old = {name: f.outside_shape for name, f in before_facts.items()}
+    new = {name: f.outside_shape for name, f in after_facts.items()}
     if old_path is None or new_path is None:  # ファイルの追加・削除は、ある側に関数外があれば変更
         return "changed" if old or new else None
     if not old or not new:
@@ -122,6 +124,36 @@ def _outside(before: _Side, after: _Side, old_path: str | None, new_path: str | 
     common = old.keys() & new.keys()
     changed = any(old[c] != new[c] for c in common) if common else set(old.values()) != set(new.values())
     return "changed" if changed else None
+
+
+def _item_changes(before: _Side, after: _Side, old: dict, new: dict, old_path: str | None,
+                  new_path: str | None) -> tuple[list, bool]:
+    """(項目の差, 項目のない版があったか)。old と new は _file_facts。"""
+    def lists(side: _Side, facts: dict) -> dict:
+        return {name: None if f.outside is None else side.extract.outsides[f.outside] for name, f in facts.items()}
+
+    olds, news = lists(before, old), lists(after, new)
+    if old_path is None:
+        pairs = [([], n) for n in news.values()]
+    elif new_path is None:
+        pairs = [(o, []) for o in olds.values()]
+    else:
+        common = sorted(olds.keys() & news.keys())
+        pairs = [(olds[c], news[c]) for c in common]
+        if not common:
+            a, b = list(olds.values()), list(news.values())
+            pairs = [(a[min(n, len(a) - 1)], b[min(n, len(b) - 1)]) for n in range(max(len(a), len(b)))]
+    changes, missing, done = [], False, set()
+    for a, b in pairs:
+        if a is None or b is None:
+            missing = True
+        elif (id(a), id(b)) not in done:  # 同じ一覧の組は1回だけ比べる
+            done.add((id(a), id(b)))
+            for change in items_outside.compare(a, b):
+                change.before_path = old_path if change.before else None
+                change.after_path = new_path if change.after else None
+                changes.append(change)
+    return items_outside.unique(changes), missing
 
 
 def _renames(before: _Side, after: _Side, changed_files: list[ChangedFile]) -> dict[str, str]:
@@ -277,6 +309,11 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
     one_sided_keys: set[str] = set()
     units_total = units_ok = 0
     analyzed: dict[str, bool] = {}
+    item_changes: list[tuple] = []  # (ラベル, path -> [Change])
+    moved_from: set[str] = set()
+    items_missing: set[str] = set()
+    itemized: set[str] = set()  # 項目を比べられたファイル
+    undecided_files: set[str] = set()
 
     def warn(kind: str, path: str | None, message: str, detail: str = "") -> None:
         warnings.append({"kind": kind, "path": path, "message": message, "detail": detail})
@@ -352,14 +389,32 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
             if side.extract:
                 read.update(f.path for f in side.extract.files)
 
-        pairs = match(aggregate(_instances(before)), aggregate(_instances(after)), failed_before, failed_after)
+        old_contexts, new_contexts, undecided = contexts(before.plan, after.plan, renames)
+        pairs = match(aggregate(_instances(before, old_contexts)), aggregate(_instances(after, new_contexts)),
+                      failed_before, failed_after)
         added_paths = {f.new_path for f in changed_files if f.old_path is None}
         deleted_paths = {f.old_path for f in changed_files if f.new_path is None}
+        old_path_of = {f.new_path: f.old_path for f in changed_files if f.old_path and f.new_path}
+        new_path_of = {old: new for new, old in old_path_of.items()}
+        read = [{f.path for f in side.extract.files} if side.extract else set() for side in (before, after)]
+        unreadable = [{p for unit_id in side.selected if side.plan and side.plan.units[unit_id].key in side.failed
+                       for p in side.plan.units[unit_id].inputs} for side in (before, after)]
+        half_read: dict[str, list] = {}  # 片方の版だけが読み込むファイル -> 関数の表示
         for pair in pairs:
             if pair.before is None and pair.after.units <= only_new and pair.after.function.path not in added_paths:
                 continue
             if pair.after is None and pair.before.units <= only_old and pair.before.function.path not in deleted_paths:
                 continue
+            if pair.before is None or pair.after is None:
+                # ファイルは両版にあるのに相手の版が読み込んでいなければ、追加・削除とは言えない
+                function = (pair.after or pair.before).function
+                other = 0 if pair.before is None else 1
+                whole = added_paths if pair.before is None else deleted_paths
+                counterpart = (old_path_of if pair.before is None else new_path_of).get(function.path, function.path)
+                if function.path not in whole and counterpart not in read[other]:
+                    if counterpart not in unreadable[other]:
+                        half_read.setdefault(function.path, []).append(function.display)
+                    continue
             record, inactive = _function_record(pair, name, capabilities, added_lines, removed_lines, config_table)
             if record is None:
                 old, function = pair.before.function, pair.after.function
@@ -372,21 +427,40 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
                     inactive_hidden.add(identity)
             else:
                 record["_inactive"] = _always_inactive(pair.after.inactive) if pair.after else []
+                record["_key"] = (pair.after or pair.before).function.key
                 functions.append(record)
                 if pair.after:
                     changed_keys.add((name, pair.after.function.path, pair.after.function.key))
 
+        for path, names in sorted(half_read.items()):
+            warn("file_one_sided", path, "片方の版でしか読み込まれておらず、追加・削除を判断できない関数があります",
+                 f"{len(names)}件: {', '.join(sorted(names)[:20])}")
+
+        by_file: dict[str, list] = {}
         for item in changed_files:
             if not (supported(item.old_path, run.extensions) or supported(item.new_path, run.extensions)):
                 continue
             analyzed[item.path] = _analyzed(before, after, item)
             if not (before.error or after.error or item.path in run.selection.unresolved_files):
                 unread.add(item.path)
-            result = _outside(before, after, item.old_path, item.new_path)
+            old = _file_facts(before, old_contexts, item.old_path)
+            new = _file_facts(after, new_contexts, item.new_path)
+            result = _outside(old, new, item.old_path, item.new_path)
             if result == "changed":
                 outside.add(item.path)
+                changes, missing = _item_changes(before, after, old, new, item.old_path, item.new_path)
+                by_file[item.path] = changes
+                (items_missing if missing else itemized).add(item.path)
             elif result == "unknown" and not (before.error or after.error):
                 outside_unknown.add(item.path)
+            if any(len({(f.outside_shape,
+                         None if f.outside is None else repr(side.extract.outsides[f.outside]))
+                        for name, f in facts.items() if name in undecided}) > 1
+                   for side, facts in ((before, old), (after, new))):
+                undecided_files.add(item.path)
+        moved_from |= items_outside.relocate(by_file)
+        labels = (after.plan or before.plan).info.labels if after.plan or before.plan else {}
+        item_changes.append((name, labels, by_file))
         for path in run.selection.unresolved_files:
             warn("unresolved_file", path, "この変更ファイルを使う解析単位が見つからず、解析していません")
         for change in run.selection.config_changes:
@@ -399,8 +473,25 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
                 and {item.old_path, item.new_path} & compared_inputs):
             warn("unresolved_file", item.path,
                  "解析できた範囲ではこの変更ファイルが読み込まれておらず、中身を解析していません")
-    for path in sorted(outside):
+    # 項目の差がないのに関数外が違うのは、関数の中の無効な部分。それを示す関数がなければ、警告を残す
+    listed = {path for _, _, by_file in item_changes for path, changes in by_file.items() if changes}
+    for item in changed_files:
+        path = item.path
+        if path not in outside or path not in itemized - items_missing or path in listed | moved_from:
+            continue
+        paths = {item.old_path, item.new_path}
+        shown = any(key[1] in paths for key in unclassified) or any(
+            (f["inactive_changes"] or not f["before"] or not f["after"])
+            and ((f["before"] and f["before"]["path"] == item.old_path)
+                 or (f["after"] and f["after"]["path"] == item.new_path)) for f in functions)
+        if shown:
+            outside.discard(path)
+        else:
+            items_missing.add(path)
+    for path in sorted(outside & (items_missing | (outside - itemized))):
         warn("outside_changed", path, "関数外、または今の構成で無効な部分に、中身を解析していない変更があります")
+    for path in sorted(undecided_files):
+        warn("outside_unknown", path, "複数の構成の対応を決められず、関数外の比較が正しくないかもしれません")
     for item in changed_files:
         if item.path in outside_unknown and not {item.old_path, item.new_path} & explained:
             warn("outside_unknown", item.path, "片方の版の情報がないため、関数外を比較できませんでした")
@@ -434,14 +525,25 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
 
     functions.sort(key=order)
     change_number = 0
+    function_ids: dict[tuple, str] = {}  # (adapter, match, key) -> id
     for number, function in enumerate(functions, 1):
         function["id"] = f"F{number:03d}"
+        function_ids[(function["adapter"], function["match"], function.pop("_key"))] = function["id"]
         ranges = function.pop("_inactive")
         if hidden is not None and ranges:
             hidden[function["id"]] = [list(r) for r in ranges]
         for change in function["changes"]:
             change_number += 1
             change["id"] = f"D{change_number:03d}"
+
+    outside_changes: dict[str, list] = {}
+    outside_omitted: dict[str, int] = {}
+    for adapter, labels, by_file in item_changes:
+        ids = {(match_, key): value for (owner, match_, key), value in function_ids.items() if owner == adapter}
+        for path, changes in by_file.items():
+            rendered, omitted = items_outside.render(changes, labels, ids)
+            outside_changes.setdefault(path, []).extend(rendered)
+            outside_omitted[path] = outside_omitted.get(path, 0) + omitted
 
     files = []
     for item in changed_files:
@@ -462,6 +564,8 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
             "unclassified_functions": sorted(
                 (value for key, value in unclassified.items() if key[1] in paths), key=lambda v: v["line"]),
             "outside_changed": item.path in outside,
+            "outside_changes": outside_changes.get(item.path, []),
+            "outside_omitted": outside_omitted.get(item.path, 0),
         })
 
     counts = {"added": 0, "removed": 0, "changed": 0}
@@ -479,6 +583,7 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
             "unclassified": len(unclassified),
             "units_total": units_total, "units_ok": units_ok, "units_failed": units_total - units_ok,
             "unsupported_files": len(unsupported), "outside_changed": len(outside),
+            "outside_items": sum(map(len, outside_changes.values())) + sum(outside_omitted.values()),
         },
         "warnings": warnings,
         "files": files,

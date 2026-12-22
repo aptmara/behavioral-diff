@@ -7,6 +7,7 @@ from __future__ import annotations
 from html import escape
 from pathlib import Path
 
+from . import outside
 from .behavior import groups, passed, when_text
 from .declared import SAME_DISPLAY, inactive_text, signature_texts
 from .flowchart import NOTICE_KINDS, views
@@ -15,6 +16,7 @@ MATCH = {"added": ("new", "新規関数"), "removed": ("gone", "削除した関�
 WARNING = {"unit_failed": "解析できず", "before_failed": "変更前を解析できず", "unsupported_language": "未対応言語",
            "config_changed": "構成の変更", "outside_changed": "関数外・無効部分の変更", "unresolved_file": "対象を特定できず",
            "outside_unknown": "関数外を比較できず", "input_unchecked": "未確認の入力",
+           "file_one_sided": "片方の版だけが読み込むファイル",
            "unit_one_sided": "片方の版にだけある解析単位", "unclassified_changed": "分類できない変更",
            "not_analyzed": "解析していないもの", "context_failed": "変更の流れの図を作れず"}
 PATH_KINDS = {"condition", "loop", "switch", "case", "exit", "try"}
@@ -48,6 +50,7 @@ def render(r: dict) -> str:
         '<section aria-labelledby="h-diff"><h2 id="h-diff">動作差分</h2>',
         '<p class="note">コードを読み取って見つけた差です。実行して確かめた結果ではありません。</p>',
         _table(functions, r["summary"].get("unclassified", 0)), "</section>",
+        outside.page(r),
         '<section aria-labelledby="h-map"><h2 id="h-map">コード構造の変化</h2>', _map(r),
         '<div class="detail">', _nav(functions), '<div class="panels">',
         *[_panel(f, r) for f in functions], "</div></div></section>", "</main>",
@@ -204,15 +207,17 @@ def _map(r: dict) -> str:
                 f'style="{_box(cx, cy, cw, ch, w, max(h - 26, 1))}"><b>{_breakable(_cell_name(f))}</b>'
                 f'<span>{label} {_plusminus(f)}</span>{mark}</a>')
         hidden = len(file.get("unclassified_functions") or [])
+        items = len(file.get("outside_changes") or []) + int(file.get("outside_omitted") or 0)
+        beyond = [f"関数の外 {items}件"] if items else []
         if not cells:
-            found = (["分類できない変更"] if hidden else []) + (["関数外・無効部分の変更"] if file.get("outside_changed") else [])
+            found = beyond + (["分類できない変更"] if hidden else []) + (["関数外・無効部分の内訳のない変更" if items else "関数外・無効部分の変更"] if file.get("outside_changed") else [])
             if file["path"] in unknown:
                 found.append("関数外は比較できず")
             reason = "解析できず" if not file["analyzed"] else "・".join(found) or "関数の変更なし"
             inner.append(f'<div class="cell none" style="inset:0"><span>{reason}</span></div>')
         name = file["path"].rpartition("/")[2]
         count = len(file["unchanged_functions"])
-        notes = ([f"分類できない変更 {hidden}"] if hidden and cells else []) + ([f"変更なし {count}"] if count else [])
+        notes = (beyond if cells else []) + ([f"分類できない変更 {hidden}"] if hidden and cells else []) + ([f"変更なし {count}"] if count else [])
         rest = f'<span class="rest">{"・".join(notes)}</span>' if notes else ""
         out.append(f'<div class="file" style="{_box(x, y, w, h, width, height)}"><div class="fname" title="{e(file["path"])}">'
                    f'<span>{e(name)}</span>{rest}</div><div class="cells">{"".join(inner)}</div></div>')
@@ -403,6 +408,7 @@ h4 small{font-weight:400;color:var(--mute);margin-left:8px}.sub,.note,.shas,.emp
 .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin:0}.summary div{background:var(--card);border-radius:18px;padding:14px 20px}.summary dt{font-size:14px;color:var(--mute);font-weight:700}.summary dd{margin:0;font-size:28px;white-space:nowrap;font-weight:700;line-height:1.3;font-variant-numeric:tabular-nums}
 .summary .warn{background:var(--mark-pale)}
 .warnings{margin:20px 0 0;background:var(--mark-pale);border-radius:18px;padding:14px 20px}.warnings summary{font-weight:700;cursor:pointer}.warnings ul{margin:8px 0 4px;padding-left:20px}
+.lines{background:var(--card);border-radius:14px;padding:12px 0;overflow-x:auto;font:13px/1.6 var(--mono);margin:6px 0 20px}.lines span{display:block;padding:0 16px;white-space:pre;width:max-content;min-width:100%;box-sizing:border-box}.lines i{display:inline-block;width:5ch;margin-right:12px;text-align:right;color:var(--mute);font-style:normal;user-select:none}.lines .in{background:var(--add);color:var(--addt)}.lines .out{background:var(--del);color:var(--delt)}h3 small{font-weight:400;color:var(--mute);font-size:14px}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}thead th{font-size:14px;color:var(--mute);font-weight:700}
 .story{background:var(--card);border-radius:22px;padding:22px 26px;margin:0 0 20px;box-shadow:0 8px 28px var(--shade)}.story h3{margin:0 0 14px;padding-bottom:12px;border-bottom:2px solid var(--ink);line-height:1.6;overflow-wrap:anywhere}
 .cause{font-size:15px;margin:0 0 16px;background:var(--soft);border-radius:14px;padding:12px 18px}.cause ul,.story details ul{margin:4px 0;padding-left:20px}.cause li{margin:4px 0}
