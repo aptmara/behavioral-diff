@@ -28,11 +28,11 @@ MAX_UNCHECKED = 20
 MAX_UNCHECKED_TEXT = 120
 MAX_UNCHECKED_LENGTH = 15_000
 MAX_TARGETS = 20  # 1つの内容で載せる対象
-MAX_CHARTS = 8
+MAX_CHARTS = 30  # 図を載せる関数の数
 MAX_OPEN_CHARTS = 2
 MAX_OPEN_CHART_LENGTH = 3_000  # これより長い図は折りたたむ
 MAX_OPEN_FILES = 4  # 変更マップのファイルがこれより多ければ折りたたむ
-MAX_CHARTS_LENGTH = 30_000
+MAX_CHARTS_LENGTH = 45_000
 MIN_CHARTS_LENGTH = 10_000  # 動作差分の表が長くても、図に残す分
 MAX_MAP_LENGTH = 10_000
 CHART_TEXT = 8_000  # 図の節で、図以外の文が使う長さの上限
@@ -184,42 +184,70 @@ def _inactive_list(functions: list) -> list:
     return out + [""]
 
 
-def _charts(functions: list, room: int) -> list:
-    """関数ごとのフローチャート。描けなかった関数も名前を出す。"""
-    shown, folded, missing, still, noted = [], [], [], [], set()
+def _summary(value, limit: int = MAX_UNCHECKED_TEXT) -> str:
+    """<summary> の中は Markdown として解釈されないので、バックスラッシュのエスケープは外す。"""
+    return re.sub(r"\\([\\*_\[\]~!])", r"\1", _text(value, limit))
+
+
+def _block_lines(function: dict, parts: list, opened: bool) -> list:
+    """関数1つの図。2枚目以降には、どの図のどの文の中かを添える。"""
+    note = _inactive_note(function)
+    body = [note, ""] if note else []
+    for i, part in enumerate(parts):
+        if i:
+            body += [f"図{i + 1}: {_text(part.where)}", ""]
+        body += [part.chart, ""]
+    if opened:
+        return [f"**{_text(function['short_name'], MAX_UNCHECKED_TEXT)}**", "", *body]
+    count = f"（図{len(parts)}枚）" if len(parts) > 1 else ""
+    return ["<details>", f"<summary>{_summary(function['short_name'])}{count}</summary>", "", *body, "</details>", ""]
+
+
+def _charts(functions: list, room: int, drawn: dict) -> list:
+    """関数ごとのフローチャート。描けなかった関数も名前を出す。drawn は描いた図の置き場。"""
+    found, missing, large, still = [], [], [], []
     targets = [f for f in functions if not _one_sided(f)]
     for function in targets:
         if not changes_flow(function["flow"]):
             still.append(function)
             continue
-        if len(shown) + len(folded) == MAX_CHARTS:
-            missing.append(function)
-            continue
-        chart = flow_chart(function["flow"])
-        note = _inactive_note(function)
-        if chart is None or len(chart) + len(note) > room:
-            missing.append(function)
-            continue
-        room -= len(chart) + len(note)
-        block = [f"**{_text(function['short_name'], MAX_UNCHECKED_TEXT)}**", "",
-                 *([note, ""] if note else []), chart, ""]
-        noted.add(id(function))  # report の id は信頼しない
-        (shown if len(shown) < MAX_OPEN_CHARTS and len(chart) <= MAX_OPEN_CHART_LENGTH else folded).append(block)
+        if id(function) not in drawn:  # report の id は信頼しない
+            drawn[id(function)] = flow_chart(function["flow"])
+        (large if drawn[id(function)] is None else found).append(function)
     if not targets:
         return []
+    blocks: dict = {}  # id(function) -> (開いて見せるか, 行)
+    for function in found:  # 最初に開いて見せるものは、レポートの順に決める
+        parts = drawn[id(function)]
+        if len(blocks) < MAX_OPEN_CHARTS and sum(len(p.chart) for p in parts) <= MAX_OPEN_CHART_LENGTH:
+            block = _block_lines(function, parts, True)
+            if _length(block) <= room:
+                room -= _length(block)
+                blocks[id(function)] = (True, block)
+    # 残りは、多くの関数が載るように短い順に選ぶ
+    rest = [(f, _block_lines(f, drawn[id(f)], False)) for f in found if id(f) not in blocks]
+    for function, block in sorted(rest, key=lambda item: _length(item[1])):
+        if len(blocks) < MAX_CHARTS and _length(block) <= room:
+            room -= _length(block)
+            blocks[id(function)] = (False, block)
+    missing = [f for f in found if id(f) not in blocks]
+    shown = [block for f in found for opened, block in [blocks.get(id(f), (None, None))] if opened]
+    folded = [block for f in found for opened, block in [blocks.get(id(f), (None, None))] if opened is False]
+
     out = ["### 関数の詳細", ""]
-    if shown or folded:
+    if blocks:
         out += ["緑は追加、赤の破線は削除、黄は変更です。変更のない処理は1つにまとめています。", ""]
     out += [line for block in shown for line in block]
     if folded:
-        out += ["<details>", f"<summary>{'ほかの関数' if shown else '関数'}のフローチャート {len(folded)}件</summary>", ""]
+        out += [f"{'ほかの関数' if shown else '関数'}のフローチャート {len(folded)}件", ""]
         out += [line for block in folded for line in block]
-        out += ["</details>", ""]
     if missing:
-        out += [f"図が大きいか数が多いため、{_names(missing)}のフローチャートは詳しいレポートにだけあります。", ""]
+        out += [f"図の数や長さの都合で、{_names(missing)}のフローチャートは詳しいレポートにだけあります。", ""]
+    if large:
+        out += [f"図が大きいため、{_names(large)}のフローチャートは詳しいレポートにだけあります。", ""]
     if still:
         out += [f"{_names(still)}は、処理の流れに差がないため図がありません（宣言などの変更）。", ""]
-    out += _inactive_list([f for f in targets if id(f) not in noted])
+    out += _inactive_list([f for f in targets if id(f) not in blocks])
     return out + _signatures(targets)
 
 
@@ -379,11 +407,12 @@ def render_comment(report: dict, run_url: str) -> str:
         targets = [f for f in functions if not _one_sided(f)]
         notes = _length(_signatures(targets)) + (MAX_NOTES_LENGTH + 200 if _inactive_list(targets) else 0)
         room -= notes
-        few = _charts(functions, min(MIN_CHARTS_LENGTH, room // 2))
+        drawn: dict = {}
+        few = _charts(functions, min(MIN_CHARTS_LENGTH, room // 2), drawn)
         table = _behavior(functions, room - _length(few) + notes)
         # 表に使わなかった分を図に回す。図の前後の文の分も空けておく
         spare = min(MAX_CHARTS_LENGTH, room - _length(table) - CHART_TEXT)
-        body = (_charts(functions, spare) if spare > MIN_CHARTS_LENGTH else few) + table
+        body = (_charts(functions, spare, drawn) if spare > MIN_CHARTS_LENGTH else few) + table
     room = MAX_LENGTH - _length(head + body + listed + unchecked + footer)
     head += _map(functions, room)
     return _join(head + body + listed + unchecked + footer)

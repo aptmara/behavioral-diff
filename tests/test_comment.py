@@ -132,6 +132,12 @@ def charts(body):
     return re.findall(r"```mermaid\n(.*?)\n```", body, re.S)
 
 
+def one(flow):
+    """1枚に収まる図の文字列。"""
+    part, = mermaid.flow_chart(flow)
+    return part.chart
+
+
 def test_flowchart_folds_the_rest_and_marks_changes():
     guard = node("dead", kind="condition", children=[{**node("return", kind="exit"), "slot": "then"}])
     fold = {"op": "fold", "slot": "body", "count": 2}
@@ -147,27 +153,33 @@ def test_flowchart_folds_the_rest_and_marks_changes():
 
 def test_flowchart_connects_code_after_one_sided_exit():
     fold = {"op": "fold", "slot": "body", "count": 2}
-    added = mermaid.flow_chart([node("return", kind="exit"), fold])
+    added = one([node("return", kind="exit"), fold])
     assert 'n2 -.->|"変更前は続く"| n3' in added
-    removed = mermaid.flow_chart([fold, node("return", "removed", "exit")])
+    removed = one([fold, node("return", "removed", "exit")])
     assert 'n3 -.->|"変更後は続く"| n4' in removed
 
 
 def test_flowchart_does_not_continue_after_unchanged_exit():
     branch = node("k", "same", "condition", [{**node("New()"), "slot": "then"}, {**node("return", "same", "exit"), "slot": "then"}])
-    text = mermaid.flow_chart([branch, node("After()", "same")])
+    text = one([branch, node("After()", "same")])
     assert "return" in text and not re.search(r"^n4 -", text, re.M)
+
+
+def check_labels(text):
+    assert text.count("```") == 2 and text.count("%%{") == 1
+    for line in text.splitlines()[3:-1]:
+        assert re.fullmatch(r'n\d+(\[|\{|\{\{|\(\[)"[^"`<>]*(<br>[^"`<>]*)*"(\]|\}|\}\}|\]\))|n\d+ -\.?->?>?(\|"[^"]*"\|)? n\d+'
+                            r"|classDef .*|class [n\d,]+ \w+", line), line
 
 
 def test_flowchart_text_cannot_leave_its_label():
     evil = '"]; click n1 "javascript:alert(1)"\n```\n%%{init: {}}%% </details> <img src=x> #35; | end\u2028x'
     flow = [node(evil, kind=kind) for kind in ("call", "condition", "loop", "switch", "case", "try", "exit")]
     flow.append({**node(evil, "changed"), "after": {"text": evil + "2", "line": 1}})
-    text = mermaid.flow_chart(flow)
-    assert text.count("```") == 2 and text.count("%%{") == 1 and "click n1 #34;" in text
-    for line in text.splitlines()[3:-1]:
-        assert re.fullmatch(r'n\d+(\[|\{|\{\{|\(\[)"[^"`<>]*(<br>[^"`<>]*)*"(\]|\}|\}\}|\]\))|n\d+ -\.?->?>?(\|"[^"]*"\|)? n\d+'
-                            r"|classDef .*|class [n\d,]+ \w+", line), line
+    parts = mermaid.flow_chart(flow)
+    assert any("click n1 #34;" in part.chart for part in parts)
+    for part in parts:
+        check_labels(part.chart)
     name, _ = mermaid.change_map([function(evil)] * 2)
     assert name.count("```") == 2 and "<img" not in name
 
@@ -204,7 +216,8 @@ def random_flow(random, depth=0, within="same", slot="body", moves=True):
         op = within if within != "same" else random.choice(["same", "same", "added", "removed", "changed"])
         moved = moves and within in ("added", "removed") and random.random() < .3
         kind = random.choice(["call", "exit", "exit", "condition", "loop", "switch", "try"] if depth < 3 else ["call", "exit"])
-        text = random.choice(["return", "throw 1", "MACRO()"] + ["break"] * (depth and not moved)) if kind == "exit" else "x"
+        text = random.choice(["return", "throw 1", "goto end", "continue", "MACRO()"]
+                             + ["break"] * (depth and not moved)) if kind == "exit" else "x"
         entry = {**node(text, "same" if moved else op, kind), "slot": slot, **({"moved": True} if moved else {})}
         inner = "same" if entry["op"] == "changed" else entry["op"]
         if moved:  # 移動した節の中は変更なし
@@ -222,6 +235,13 @@ def random_flow(random, depth=0, within="same", slot="body", moves=True):
             for text in ["case 1", "case 2", "default"][random.randint(0, 1):random.randint(2, 3)]:
                 case = inner if inner != "same" else random.choice(["same", "added", "removed"])
                 entry["children"].append({**node(text, case, "case", random_flow(random, depth + 1, case, moves=False)), "slot": "case"})
+        if not moved and depth < 3 and entry["kind"] in ("call", "condition", "loop") and random.random() < .15:
+            inside = random_flow(random, 3, inner, "lambda", moves=False)  # 深さ3は、呼び出しと終了だけ
+            for n in inside:
+                for side in ("before", "after"):
+                    if n[side] and n[side]["text"] == "break":
+                        n[side] = {**n[side], "text": "return"}
+            entry["children"] = entry["children"] + inside
         out.append(entry)
     return out
 
@@ -243,15 +263,15 @@ FOLD = {"op": "fold", "slot": "body", "count": 3}
 
 
 def links(flow):
-    text = mermaid.flow_chart(flow)
+    text = one(flow)
     text = re.sub(r"#(\d+);", lambda c: chr(int(c[1])), text)
     return [line for line in text.splitlines() if re.match(r"n\d+ -", line)]
 
 
 def test_macro_exit_may_continue():
     assert links([node("RETURN_IF_FAILED(hr)", kind="exit"), FOLD])[1:] == ['n2 -->|"終了しなければ"| n3', "n3 --> n4"]
-    text = mermaid.flow_chart([node("x"), node("return_if(a)", "same", "exit"), FOLD])
-    assert "ここで終了することがある" in text and "return#95;if" in text
+    text = one([node("x"), node("return_if(a)", "same", "exit"), FOLD])
+    assert "ここで終了することがある" in text and "return_if" in text
 
 
 def test_one_sided_exit_is_linked_from_its_own_box():
@@ -277,7 +297,7 @@ def test_switch_edges():
 
 def test_invisible_characters_stay_visible():
     changed = {**node("a", "changed"), "before": {"text": "a\u202eb", "line": 1}, "after": {"text": "ab", "line": 1}}
-    assert "U#43;202E" in mermaid.flow_chart([changed])
+    assert "U#43;202E" in one([changed])
 
 
 def test_map_is_shrunk_or_noted():
@@ -296,22 +316,396 @@ def test_charts_leave_room_for_the_table():
 
 
 def test_functions_without_flow_change_are_named():
-    body = render_comment(report([function(f"F{i}") for i in range(9)] + [function("Sig", [node("x", "same")])]), RUN_URL)
+    body = render_comment(report([function(f"F{i}") for i in range(31)] + [function("Sig", [node("x", "same")])]), RUN_URL)
     assert "1関数（Sig）は、処理の流れに差がないため図がありません" in body
-    assert "1関数（F8）のフローチャートは詳しいレポートにだけあります" in body
+    assert "図の数や長さの都合で、1関数（F30）のフローチャートは詳しいレポートにだけあります" in body
 
 
 def test_large_flowcharts_are_named_not_hidden():
-    big = function("Big", [node(f"x{i}", kind="condition") for i in range(60)])
-    many = [function(f"F{i}") for i in range(12)]
+    big = function("Big", [node(f"x{i}", kind="condition") for i in range(600)])
+    many = [function(f"F{i}") for i in range(40)]
     body = render_comment(report([big, *many]), RUN_URL)
-    assert len(charts(body)) == 1 + 8 and "ほかの関数のフローチャート 6件" in body
-    assert "5関数（Big、F8、F9、F10、F11）のフローチャートは詳しいレポートにだけあります" in body
-    assert body.count("<details>") == body.count("</details>")
+    assert len(charts(body)) == 30 + 1 and "ほかの関数のフローチャート 28件" in body  # 1は変更マップ
+    assert "図が大きいため、1関数（Big）のフローチャートは詳しいレポートにだけあります" in body
+    assert "図の数や長さの都合で、10関数（F30、F31、F32、F33、F34 など）" in body
+    assert body.count("<details>") == body.count("</details>") == 28
     deep = node("x", kind="condition")
     for _ in range(3_000):
         deep = {**node("x", kind="condition", children=[deep])}
     assert mermaid.flow_chart([deep]) is None
+    assert mermaid.flow_chart(big["flow"]) is None and mermaid.flow_chart([node("x", "same")]) == []
+
+
+# ---- 図の分割
+
+
+def boxes(text):
+    """図の箱の (色, ラベル)。"""
+    css = {name: c for names, c in re.findall(r"^class (\S+) (\w+)$", text, re.M) for name in names.split(",")}
+    return [(css[name], label) for name, label in re.findall(r'^(n\d+)[\[({]+"(.*?)"[\])}]+$', text, re.M)]
+
+
+def changed_boxes(parts):
+    """変更した文の箱。切り出した図の代わりの箱は除く。"""
+    return sorted(found for part in parts for found in boxes(part.chart)
+                  if found[0] != "fold" and "に続く" not in found[1])
+
+
+def then(text, children, op="same", slot="then"):
+    return {**node(text, op, "condition"), "children": [{**c, "slot": slot} for c in children]}
+
+
+def steps(prefix, count, op="added"):
+    """1つにまとまらない文の並び。"""
+    return [node(f"{prefix}{i}", op, "condition") for i in range(count)]
+
+
+def test_small_function_stays_in_one_chart():
+    part, = mermaid.flow_chart([then("a", steps("t", 27))])
+    assert part.where == "" and len(boxes(part.chart)) == 30
+
+
+def test_large_branch_goes_to_another_chart():
+    first, second = mermaid.flow_chart([then("flag", steps("t", 20)), then("g", steps("u", 15), slot="else")])
+    assert "変更あり#65288;変更した文 20件#65289;<br>図2に続く" in first.chart and "t0" not in first.chart
+    assert 'n1(["図1の『flag』が「はい」のとき"])' in decoded([second])[0].replace("<br>", "")
+    assert "図1に戻る" in second.chart and second.where == "図1の『flag』の「はい」の中"
+    stub = [found for found in boxes(first.chart) if "図2に続く" in found[1]]
+    assert stub[0][0] == "added"
+    mixed = mermaid.flow_chart([then("flag", steps("t", 20) + steps("r", 3, "removed")), *steps("u", 15)])
+    assert [css for css, label in boxes(mixed[0].chart) if "図2に続く" in label] == ["changed"]
+
+
+def test_long_sequence_is_cut_in_the_middle():
+    parts = mermaid.flow_chart(steps("s", 70))
+    assert len(parts) == 3 and [part.where for part in parts[1:]] == ["図1の続き", "図2の続き"]
+    assert "図2に続く" in parts[0].chart and "図1の続き" in parts[1].chart and "図2に戻る" in parts[2].chart
+    assert len(changed_boxes(parts)) == 70 and all(len(boxes(part.chart)) <= 30 for part in parts)
+
+
+def force_split(monkeypatch, width=400):
+    for name, value in (("SPLIT_BOXES", 6), ("MIN_CHUNK", 1), ("MAX_PARTS", 10_000), ("MAX_BOXES", 10_000),
+                        ("WIDTHS", (width,))):
+        monkeypatch.setattr(mermaid, name, value)
+
+
+def unsplit(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    monkeypatch.setattr(mermaid, "SPLIT_BOXES", 10_000)
+
+
+def number(flow, count):
+    """どの文か分かるように番号を付ける。default は分岐先の判定に使うので変えない。"""
+    for n in flow:
+        for side in ("before", "after"):
+            if n.get(side) and n[side]["text"] != "default":
+                n[side] = {**n[side], "text": f"{n[side]['text'].split()[0]} {count[0]}"}
+        count[0] += 1
+        number(n.get("children") or [], count)
+    return flow
+
+
+@pytest.mark.parametrize("width", [300, 700, float("inf")])
+def test_every_change_is_drawn_once_after_splitting(monkeypatch, width):
+    source = random.Random(11)
+    split = 0
+    for _ in range(600):
+        flow = number(random_flow(source), [0])
+        for _ in range(source.randint(0, 2)):
+            flow = number([then("w", flow, source.choice(["same", "added"])), *random_flow(source)], [0])
+        if not mermaid.changes_flow(flow):
+            continue
+        unsplit(monkeypatch)
+        whole = mermaid.flow_chart(flow)
+        force_split(monkeypatch, width)
+        parts = mermaid.flow_chart(flow)
+        message = json.dumps(flow, ensure_ascii=False)
+        assert len(whole) == 1 and changed_boxes(parts) == changed_boxes(whole), message
+        assert ("関数の終わり" in parts[0].chart) == ("関数の終わり" in whole[0].chart), message
+        for i, part in enumerate(parts[1:], 2):
+            assert sum(f"図{i}に続く" in p.chart for p in parts) == 1, message
+            check_labels(part.chart)
+        split += len(parts) > 1
+    assert split > 200
+
+
+@pytest.mark.parametrize("width", [300, float("inf")])
+def test_edges_agree_with_each_version_after_splitting(monkeypatch, width):
+    force_split(monkeypatch, width)
+    source = random.Random(7)
+    seen, split = set(), 0
+    for _ in range(3_000):
+        flow = random_flow(source)
+        message = json.dumps(flow, ensure_ascii=False)
+        plan = mermaid._Plan(width)
+        plan.sequence(flow)
+        chart = mermaid._Chart(plan.cuts)
+        ends = chart.sequence(flow, [mermaid._Edge("n0")], 0)
+        expected = {side for side in ("before", "after") if falls(flowchart.project(flow, side))[0]}
+        assert mermaid._alive(ends) == expected, message
+        assert mermaid._entering(ends) == mermaid._entering(mermaid._Chart().sequence(flow, [mermaid._Edge("n0")], 0)), message
+        seen.add(frozenset(expected))
+        split += len(chart.parts) > 1
+    assert len(seen) == 4 and split > 500
+
+
+def decoded(parts):
+    return [re.sub(r"#(\d+);", lambda c: chr(int(c[1])), part.chart) for part in parts]
+
+
+def test_cut_branch_that_ends_in_one_version(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    # 追加した終了だけの枝は、変更前だけが抜ける
+    first, second, *_ = decoded(mermaid.flow_chart([then("k", [*steps("a", 8), node("return 1", kind="exit")]), FOLD]))
+    assert re.search(r'-->\|"はい"\| n\d+', first) and "■ この中で終了" not in first
+    assert re.search(r'-\.->\|"変更前は続く"\| n\d+', first) and "図1に戻る" in second
+
+
+def test_cut_branch_that_ends_in_both_versions(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    flow = [then("k", [*steps("a", 8), node("return 1", "same", "exit")]), FOLD]
+    parts = decoded(mermaid.flow_chart(flow))
+    stub = re.search(r'^(n\d+)\["変更あり.*図2に続く<br>■ この中で終了"\]$', parts[0], re.M)[1]
+    assert not re.search(rf"^{stub} -", parts[0], re.M)  # 枝からは、後の処理へ進まない
+    assert not any("に戻る" in part for part in parts[1:])
+
+
+def test_break_leaves_the_cut_chart(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    body = [then("k", [*steps("a", 8), node("break", "same", "exit")]), node("z()")]
+    loop = {**node("i", "same", "loop"), "children": body}
+    first, second, third, *_ = decoded(mermaid.flow_chart([loop, FOLD]))
+    assert "繰り返し（分岐）を抜ける" in second and "途中で抜ける場合" in first and "図1に戻る" in second
+    assert "繰り返し（分岐）を抜ける" in third and "図2に戻る" not in third  # 枝は break だけで終わる
+    stub = re.search(r'^(n\d+)\[.*図2に続く', first, re.M)[1]
+    fold = re.search(r'^(n\d+)\["変更なし（3件）', first, re.M)[1]
+    assert f'{stub} -->|"途中で抜ける場合"| {fold}' in first
+
+
+def exit_node(text, op="same"):
+    return node(text, op, "exit")
+
+
+def loop_of(children, op="same"):
+    return {**node("i", op, "loop"), "children": children}
+
+
+def stubs(flow):
+    """切り出した図の代わりの箱のラベル。図の順。"""
+    return [label for text in decoded(mermaid.flow_chart(flow)) for _, label in boxes(text) if "に続く" in label]
+
+
+@pytest.mark.parametrize("wrap, ending, expected", [
+    ("loop", "continue", "■ 次の繰り返しへ"),
+    ("try", "throw E()", "■ 例外を投げる"),
+    ("", "throw E()", "■ この中で終了"),
+    ("", "goto done", "■ 指定の場所へ移る"),
+    ("", "co_return", "■ この中で終了"),
+])
+def test_cut_box_names_how_it_leaves(monkeypatch, wrap, ending, expected):
+    force_split(monkeypatch, float("inf"))
+    flow = [then("k", [*steps("a", 3), exit_node(ending)]), FOLD]
+    if wrap == "loop":
+        flow = [loop_of(flow)]
+    elif wrap == "try":
+        flow = [{**node("try", "same", "try"), "children": flow
+                 + [{**node("catch", "same", "other", [node("log()")]), "slot": "catch"}]}]
+    found = [label for label in stubs(flow) if "■" in label]
+    assert found and all(label.endswith(f"<br>{expected}") for label in found)
+
+
+def test_cut_box_with_several_ways_out(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    branch = then("m", [*steps("a", 3), exit_node("return 1")])
+    branch["children"] += [{**exit_node("continue"), "slot": "else"}]
+    assert stubs([loop_of([then("k", [branch]), FOLD])])[0].endswith("■ この後の処理へは進まない")
+
+
+def test_cut_box_in_unreachable_code_says_nothing(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    found = stubs([exit_node("return"), then("k", [*steps("a", 3), exit_node("return 1")]), FOLD])
+    assert found and "■" not in found[0]
+
+
+@pytest.mark.parametrize("op, expected", [("added", "変更後は途中で抜ける"), ("removed", "変更前は途中で抜ける")])
+def test_break_in_one_version_is_dotted(monkeypatch, op, expected):
+    force_split(monkeypatch, float("inf"))
+    body = [then("k", [*steps("a", 3, "changed"), exit_node("break", op)]), node("z()", "same")]
+    first = decoded(mermaid.flow_chart([loop_of(body), FOLD]))[0]
+    assert f'-.->|"{expected}"|' in first
+
+
+def test_case_that_always_breaks(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    case = {**node("case 1", "same", "case", [*steps("a", 3), exit_node("break")]), "slot": "case"}
+    text = "".join(decoded(mermaid.flow_chart([{**node("s", "same", "switch"), "children": [case]}, FOLD])))
+    assert '"繰り返し・分岐を抜ける"|' in text and "途中で抜ける場合" not in text
+
+
+def test_moved_statements_are_not_counted_as_changed(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    moved = [{**node(f"m{i}", "same", "condition"), "moved": True} for i in range(3)]
+    assert stubs([then("k", moved, "added"), FOLD])[0].startswith("変更あり（囲みが変わった既存の処理 3件）<br>")
+    assert stubs([then("k", [*moved, *steps("a", 2)], "added"), FOLD])[0].startswith(
+        "変更あり（変更した文 2件、<br>囲みが変わった既存の処理 3件）<br>")
+
+
+def exit_ways(nodes, caught):
+    """1つの版の並びの (下へ進むか, 届く終了の抜け方)。図とは別に計算する。"""
+    found = set()
+    for n in nodes:
+        text = (n["after"] or n["before"])["text"].split()[0]
+        kids = {slot: [c for c in n["children"] if c["slot"] == slot] for slot in ("body", "then", "else", "catch")}
+        if n["kind"] == "exit" and text != "MACRO()":
+            way = {"break": "break", "continue": "continue", "goto": "goto"}.get(text)
+            return False, found | {way or ("throw" if text == "throw" and caught else "function")}
+        if n["kind"] == "condition":
+            paths = [exit_ways(kids["then"], caught), exit_ways(kids["else"], caught)]
+            found |= paths[0][1] | paths[1][1]
+        elif n["kind"] == "loop":
+            found |= exit_ways(kids["body"], caught)[1] - {"break", "continue"}
+            continue
+        elif n["kind"] == "try":
+            paths = [exit_ways(kids["body"], True)]
+            found |= paths[0][1] - {"throw"}
+            paths += [exit_ways(c["children"], caught) for c in kids["catch"]]
+            found |= set().union(*(ways for _, ways in paths[1:]))
+        elif n["kind"] == "switch":
+            cases = [exit_ways([c for c in case["children"] if c["slot"] != "lambda"], caught) for case in n["children"]]
+            found |= set().union(*(ways for _, ways in cases)) - {"break"}
+            if any((c["after"] or c["before"])["text"] == "default" for c in n["children"]) and not cases[-1][0] \
+                    and not any("break" in ways for _, ways in cases):
+                return False, found
+            continue
+        elif kids["body"]:  # catch
+            paths = [exit_ways(kids["body"], caught)]
+            found |= paths[0][1]
+        else:
+            continue
+        if not any(falls_through for falls_through, _ in paths):
+            return False, found
+    return True, found
+
+
+def in_try(nodes, target, sides=frozenset()):
+    """target が try の中にある版。見つからなければ None。"""
+    for n in nodes:
+        if n is target:
+            return sides
+        for child in n["children"]:
+            inner = sides
+            if child["slot"] == "lambda":
+                inner = mermaid.BOTH
+            elif n["kind"] == "try" and child["slot"] != "catch":
+                inner = sides | mermaid._versions(n)
+            found = in_try([child], target, inner)
+            if found is not None:
+                return found
+    return None
+
+
+def test_cut_box_text_agrees_with_how_each_version_leaves(monkeypatch):
+    force_split(monkeypatch, float("inf"))
+    original, seen = mermaid._Chart.cut, []
+    flow: list = []
+
+    def cut(chart, n, tail, into, draw):
+        ends = original(chart, n, tail, into, draw)
+        text = re.sub(r"#(\d+);", lambda c: chr(int(c[1])), "\n".join(chart.lines))
+        label = [label for label in re.findall(r'^n\d+\["(.*)"\]$', text, re.M) if "に続く" in label][-1]
+        if "■" in label:
+            ways = set()
+            for side in mermaid._entering(into):
+                caught = side in in_try(flow, n)
+                if n["kind"] == "case":  # 分岐先の並びは、どれからも始まる
+                    for case in flowchart.project(tail, side):
+                        ways |= exit_ways([c for c in case["children"] if c["slot"] != "lambda"], caught)[1]
+                else:
+                    ways |= exit_ways(flowchart.project(tail, side), caught)[1]
+            ways -= {"break"}
+            expected = mermaid.WAY_TEXT[ways.pop()] if len(ways) == 1 else mermaid.NO_WAY_TEXT
+            assert label.endswith(f"■ {expected}"), json.dumps(flow, ensure_ascii=False)
+            seen.append(expected)
+        return ends
+
+    monkeypatch.setattr(mermaid._Chart, "cut", cut)
+    source = random.Random(5)
+    for _ in range(3_000):
+        flow[:] = random_flow(source)
+        plan = mermaid._Plan(float("inf"))  # flow_chart は節を写すので、直接描く
+        plan.sequence(flow)
+        mermaid._Chart(plan.cuts).sequence(flow, [mermaid._Edge("n0")], 0)
+    assert set(seen) == {*mermaid.WAY_TEXT.values(), mermaid.NO_WAY_TEXT}, set(seen)
+
+
+def test_too_many_boxes_are_given_up_without_planning(monkeypatch):
+    def fail(*args):
+        raise AssertionError("計画しない")
+
+    monkeypatch.setattr(mermaid, "_Plan", fail)
+    assert mermaid.flow_chart([node(f"x{i}", kind="condition") for i in range(721)]) is None
+    nested = [then(f"c{i}", steps("t", 9)) for i in range(80)]
+    assert mermaid.flow_chart(nested) is None
+
+
+def test_mergeable_statements_count_as_one_box():
+    flow = [then("k", [node(f"x{i}", kind="other") for i in range(1_500)])]
+    assert mermaid._least_boxes(flow) == 2 and len(mermaid.flow_chart(flow)) == 1
+
+
+def test_wider_limits_are_not_tried_when_width_did_not_matter(monkeypatch):
+    calls = []
+    original = mermaid._draw
+    monkeypatch.setattr(mermaid, "_draw", lambda nodes, plan: calls.append(plan) or original(nodes, plan))
+    assert mermaid.flow_chart([node(f"x{i}", kind="condition") for i in range(600)]) is None
+    assert len(calls) == 1
+
+
+def test_long_sequence_is_measured_once_per_box(monkeypatch):
+    measured = []
+    original = mermaid._Item.measure
+    monkeypatch.setattr(mermaid._Item, "measure", lambda item: measured.append(1) or original(item))
+    mermaid.flow_chart(steps("s", 300))
+    assert len(measured) == 300
+
+
+def test_cut_heading_and_label_escape_hostile_text():
+    evil = "@user #12 </details> <img src=x> `q` a|b\n```"
+    value = function(evil, [then(evil, steps("t", 40))])
+    parts = mermaid.flow_chart(value["flow"])
+    for part in parts:
+        check_labels(part.chart)
+    body = render_comment(report([value]), RUN_URL)
+    shown = re.sub(r"&#\d+;", "", re.sub(r"```mermaid\n.*?\n```", "", body, flags=re.S)).replace(MARKER, "")
+    assert len(parts) > 1 and "図2: 図1の" in body
+    for raw in ("@user", "#12", "<img", "```", "a|b"):
+        assert raw not in shown, raw
+    assert body.count("<details>") == body.count("</details>")
+
+
+def test_folded_functions_have_their_own_details():
+    split = function("A::big_one", [then("flag", steps("t", 40))])
+    body = render_comment(report([function("F0"), function("F1"), function("x_y"), split]), RUN_URL)
+    assert "ほかの関数のフローチャート 2件\n\n<details>\n<summary>x_y</summary>\n\n```mermaid" in body
+    count = len(mermaid.flow_chart(split["flow"]))
+    assert f"<summary>A::big_one（図{count}枚）</summary>" in body and body.count("<details>") == 2
+
+
+def test_short_charts_are_chosen_first_and_keep_report_order(monkeypatch):
+    monkeypatch.setattr(comment_md, "MAX_OPEN_CHARTS", 0)
+    sizes = [20, 1, 25, 2, 1]
+    functions = [function(f"Fn{i}", steps(f"s{i}_", size)) for i, size in enumerate(sizes)]
+    lines = comment_md._charts(functions, 3_000, {})
+    text = "\n".join(lines)
+    assert re.findall(r"(?:\*\*|<summary>)(Fn\d)", text) == ["Fn1", "Fn3", "Fn4"]
+    assert "図の数や長さの都合で、2関数（Fn0、Fn2）" in text and len(text) < 3_000 + 1_000
+
+
+def test_underscore_between_letters_is_not_encoded():
+    assert mermaid._safe("a_b_c") == "a_b_c"
+    assert mermaid._safe("__FILE__") == "#95;#95;FILE#95;#95;"
+    assert mermaid._safe("_x_") == "#95;x#95;"
+    assert mermaid._safe("a__b") == "a#95;#95;b"
 
 
 def test_change_map_groups_by_file_and_puts_all_kinds():
