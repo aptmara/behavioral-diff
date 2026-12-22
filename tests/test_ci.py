@@ -350,6 +350,8 @@ def test_reusable_workflow_keeps_pr_code_away_from_the_write_token():
     text = (REPO / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
     compare, comment = text.split("\n  compare:\n")[1].split("\n  comment:\n")
     assert "\npermissions: {}\n" in text and "write" not in compare
+    # 取り消されたときも動かし、前の結果を残さない
+    assert "if: ${{ always() && " in comment
     # 投稿のジョブで取るのは、この Action 自身だけ
     assert comment.count("actions/checkout@") == 1 and "repository: ${{ job.workflow_repository }}" in comment
     assert text.count("persist-credentials: false") == text.count("actions/checkout@") == 3

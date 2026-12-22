@@ -65,8 +65,8 @@ jobs:
   comment:
     name: コメント
     needs: compare
-    # 解析が失敗しても、そのことを投稿する。フォークからの PR では書き込めないので、解析の要約だけにする
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    # 解析が失敗しても、取り消されても、そのことを投稿する（前の結果を残さない）。フォークからの PR では書き込めないので、解析の要約だけにする
+    if: ${{ always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
