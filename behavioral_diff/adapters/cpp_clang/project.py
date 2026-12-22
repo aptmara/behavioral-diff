@@ -16,7 +16,7 @@ LABELS = {
     "build_condition": "コンパイル条件",
     "state_note": "静的解析で検出した範囲。ポインタや参照経由は漏れる場合があります",
 }
-CAPABILITIES = ["statements", "paths", "typed_comparisons", "state_accesses"]
+CAPABILITIES = ["statements", "paths", "typed_comparisons", "state_accesses", "context"]
 EXTENSIONS = [".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"]
 
 INCLUDE_RE = re.compile(rb'^[ \t]*#[ \t]*include[ \t]*([<"])([^>"\r\n]+)[>"]', re.M)
@@ -71,6 +71,14 @@ class Paths:
         return self._cache[key]
 
 
+def read_settings(path):
+    with open(path, encoding="utf-8-sig") as f:
+        settings = json.load(f)
+    if "error" in settings:  # 準備の失敗。呼び出し側は最終行だけを理由にするので、1行にする
+        raise RuntimeError("準備に失敗しました: " + " ".join(str(settings["error"]).split()))
+    return settings
+
+
 class Unit:
     def __init__(self, path, directory, argv, rel):
         self.path = path
@@ -89,11 +97,7 @@ class Project:
 
     @classmethod
     def load(cls, root, settings_path):
-        with open(settings_path, encoding="utf-8-sig") as f:
-            settings = json.load(f)
-        if "error" in settings:  # 準備の失敗。呼び出し側は最終行だけを理由にするので、1行にする
-            raise RuntimeError("準備に失敗しました: " + " ".join(str(settings["error"]).split()))
-        return cls(root, settings)
+        return cls(root, read_settings(settings_path))
 
     def parse_args(self, unit):
         s = self.settings

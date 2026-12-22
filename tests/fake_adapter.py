@@ -12,7 +12,7 @@ from pathlib import Path
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["plan", "extract"])
+    parser.add_argument("operation", choices=["plan", "extract", "context"])
     for name in ("--root", "--settings", "--out"):
         parser.add_argument(name, type=Path, required=True)
     parser.add_argument("--request", type=Path)
@@ -36,7 +36,8 @@ def main() -> int:
     head = {
         "facts_schema": 1,
         "adapter": {"name": "fake", "version": "0.1.0", "language": spec.get("language", "C++")},
-        "capabilities": spec.get("capabilities", ["statements", "paths", "typed_comparisons", "state_accesses"]),
+        "capabilities": spec.get("capabilities",
+                                 ["statements", "paths", "typed_comparisons", "state_accesses", "context"]),
         "labels": {"state": "メンバ変数"},
         "configs": [{"id": k, "identity": v, "fields": {"name": v}} for k, v in configs.items()],
     }
@@ -44,6 +45,10 @@ def main() -> int:
     def unit_id(u):
         return ids[u["key"] + "|" + u.get("config", "K1")]
 
+    if args.operation == "context":  # 要求は before / after の作業ツリーごとに来る
+        empty = {"functions": {}, "outer": {}, "types": {}, "present": []}
+        args.out.write_text(json.dumps(spec.get("context", empty), ensure_ascii=False), encoding="utf-8")
+        return 0
     if args.operation == "plan":
         head["extensions"] = spec.get("extensions", [".cpp", ".h"])
         head["units"] = [{

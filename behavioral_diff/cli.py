@@ -12,6 +12,7 @@ from pathlib import Path
 from .adapters.git_source import GitError, GitSource
 from .adapters.process_analyzer import ProcessAnalyzer
 from .core.compare import AdapterRun, build_report
+from .core.context import add_context
 from .core.facts import FactsError, parse_extract, parse_plan
 from .core.ports import AnalyzerError, ReportWriter
 from .core.select import select, supported
@@ -63,8 +64,7 @@ def _both(calls: dict) -> tuple[dict, dict]:
     return results, errors
 
 
-def _analyze(args, changed) -> AdapterRun:
-    analyzer = ProcessAnalyzer(args.adapter, timeout=args.timeout)
+def _analyze(args, analyzer, changed) -> AdapterRun:
     roots = {"before": args.before, "after": args.after}
     settings = {"before": args.before_settings, "after": args.after_settings}
 
@@ -157,11 +157,17 @@ def _compare(args) -> int:
         _log(f"[エラー] 比較基準を確定できません: {error}")
         return EXIT_ANALYSIS
 
-    run = _analyze(args, changed)
+    analyzer = ProcessAnalyzer(args.adapter, timeout=args.timeout)
+    run = _analyze(args, analyzer, changed)
+    hidden: dict = {}
     with _Timer("比較"):
         comparison = {"before": before_sha, "after": after_sha, "before_label": args.before_label,
                       "after_label": args.after_label, "repo_url": args.repo_url}
-        report = build_report([run], changed, comparison, args.title, SOURCE_EXTENSIONS)
+        report = build_report([run], changed, comparison, args.title, SOURCE_EXTENSIONS, hidden)
+    roots = {"before": args.before, "after": args.after}
+    settings = {"before": args.before_settings, "after": args.after_settings}
+    with _Timer("context"):
+        add_context(report, hidden, lambda side, request: analyzer.context(roots[side], settings[side], request))
     with _Timer("出力"):
         if not _write(report, args.out, [JsonFileWriter(), SummaryWriter()]):
             return EXIT_OUTPUT

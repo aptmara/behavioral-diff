@@ -230,9 +230,27 @@ def _location(record) -> dict | None:
     return {"path": f.path, "start": f.start, "end": f.end}
 
 
+def _always_inactive(found: dict) -> list:
+    """どの解析単位でも無効な行の範囲。どれか1つで有効な行は含めない。"""
+    common = None
+    for _, items in found.values():
+        lines = {n for item in items if item.end > item.start for n in range(item.start, item.end + 1)}
+        common = lines if common is None else common & lines
+    ranges: list = []
+    for n in sorted(common or ()):
+        if ranges and n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return [tuple(r) for r in ranges]
+
+
 def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], comparison: dict,
-                 title: str, source_extensions=frozenset()) -> dict:
-    """source_extensions は既知のソース拡張子。どのアダプタも対応しないものを未対応言語に数える。"""
+                 title: str, source_extensions=frozenset(), hidden: dict | None = None) -> dict:
+    """source_extensions は既知のソース拡張子。どのアダプタも対応しないものを未対応言語に数える。
+
+    hidden には、関数の id ごとに、変更後の版で今の構成では無効な行の範囲を入れる（context の要求に使う）。
+    """
     added_lines = {f.new_path: f.added_lines for f in changed_files if f.new_path}
     removed_lines = {f.old_path: f.removed_lines for f in changed_files if f.old_path}
     extensions = frozenset().union(*(run.extensions for run in runs)) if runs else frozenset()
@@ -353,6 +371,7 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
                 if hidden and inactive:
                     inactive_hidden.add(identity)
             else:
+                record["_inactive"] = _always_inactive(pair.after.inactive) if pair.after else []
                 functions.append(record)
                 if pair.after:
                     changed_keys.add((name, pair.after.function.path, pair.after.function.key))
@@ -417,6 +436,9 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
     change_number = 0
     for number, function in enumerate(functions, 1):
         function["id"] = f"F{number:03d}"
+        ranges = function.pop("_inactive")
+        if hidden is not None and ranges:
+            hidden[function["id"]] = [list(r) for r in ranges]
         for change in function["changes"]:
             change_number += 1
             change["id"] = f"D{change_number:03d}"

@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from behavioral_diff.adapters.cpp_clang import extract, project
+from behavioral_diff.adapters.cpp_clang import context, docs, extract, project
+from behavioral_diff.adapters.process_analyzer import ProcessAnalyzer
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures" / "cpp"
@@ -618,3 +619,254 @@ def test_header_read_twice_keeps_directives_in_the_function(tmp_path):
     result = analyze(tmp_path, '#include "h.h"\n#include "h.h"\nint m() { return f(); }\n', name="a.cpp",
                      files={"h.h": header})
     assert inactive_lines(result) == [(5, 5), (7, 7)]
+
+
+# ---- context（libclang も compile_commands も使わない）
+
+
+HEADER = """#pragma once
+/// 衝突の出来事
+struct CollisionEvent {
+    int entityA; ///< 当てた側
+    float depth = 0;
+};
+/**
+ * @brief 物理の更新を
+ * 行います
+ */
+void UpdatePhysics(int count);
+class Player {
+public:
+    /// @brief 跳ぶ
+    void Jump();
+    void Land();
+    std::vector<CollisionEvent> m_events;
+};
+class Other {
+public:
+    void Land();
+};
+"""
+
+SOURCE = """#include "game.h"
+void Tick() {
+    UpdatePhysics(3);
+}
+void UpdatePhysics(int count) {
+    // 全部見る
+    for (int i = 0; i < count; ++i) {
+        if (i > 1) {
+            Player player;
+            player.Jump();
+            m_events.push_back({i});
+        } else {
+            Unknown();
+        }
+    }
+    Finish(); // 後始末
+}
+void Player::Jump() {}
+void Player::Land() {}
+void Other::Land() {}
+void Run(Thing& t) {
+    t.Land();
+}
+void Finish() {}
+void Unknown() {}
+"""
+
+
+def context_of(tmp_path, functions, files=None, **extra):
+    for name, text in (files or {"src/game.h": HEADER, "src/game.cpp": SOURCE}).items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
+    return context.run(str(tmp_path), {"functions": functions, **extra})
+
+
+def asked(ident, name, start, end, scope="", changes=(), path="src/game.cpp", **extra):
+    return {"id": ident, "scope": scope, "name": name, "path": path, "start": start, "end": end,
+            "changes": list(changes), **extra}
+
+
+def at(unit, line, text, kind="call", **extra):
+    return {"id": unit, "lines": [line], "statements": [{"line": line, "kind": kind, "text": text}], **extra}
+
+
+def test_context_reports_enclosing_loops_conditions_and_next(tmp_path):
+    result = context_of(tmp_path, [asked("F001", "UpdatePhysics", 5, 17, changes=[
+        at("U1", 10, "player.Jump()"), at("U2", 13, "Unknown()"), at("U3", 11, "m_events.push_back({i})")])],
+        names=["CollisionEvent", "Finish", "Nowhere"], types=["CollisionEvent"])
+    function_ = result["functions"]["F001"]
+    changes = function_["changes"]
+    assert function_["doc"] == "物理の更新を 行う"
+    assert [(s["kind"], s["text"], s["doc"], s["count"]) for s in changes["U1"]["chain"]] == [
+        ("loop", "i < count の間", "全部見る", "count"), ("if", "i > 1 のとき", None, None)]
+    assert changes["U1"]["docs"] == ["跳ぶ"] and changes["U1"]["next"] == "m_events.push_back()"
+    assert changes["U2"]["chain"][1]["text"] == "i > 1 でない"
+    assert changes["U2"]["docs"] == [] and changes["U2"]["undocumented"] == ["Unknown"]
+    assert changes["U3"]["docs"] == ["衝突の出来事 を追加"] and changes["U3"]["types"] == ["CollisionEvent"]
+    assert result["types"]["CollisionEvent"] == {"doc": "衝突の出来事", "members": ["entityA", "depth"]}
+    assert result["present"] == ["Finish"]  # コメントにしかない名前、ない名前は含めない
+
+
+def test_context_callers_are_followed_and_ambiguity_is_kept(tmp_path):
+    result = context_of(tmp_path, [asked("F001", "Jump", 18, 18, "Player"), asked("F002", "Land", 19, 19, "Player"),
+                                   asked("F003", "Tick", 2, 4)])
+    jump = result["functions"]["F001"]
+    assert jump["doc"] == "跳ぶ" and [s["name"] for s in jump["callers"]] == ["UpdatePhysics"]
+    assert [s["text"] for s in jump["callers"][0]["chain"]] == ["i < count の間", "i > 1 のとき"]
+    assert [s["name"] for s in result["outer"]["UpdatePhysics"]["callers"]] == ["Tick"]
+    assert "Tick" not in result["outer"]  # 要求した関数は、outer に重ねない
+    assert result["functions"]["F002"]["callers"] is None  # 同名の関数があり、特定できない
+    assert result["functions"]["F003"]["callers"] == [] and result["functions"]["F003"]["doc"] is None
+
+
+GUARDED = """void f() {
+#ifdef PROFILE
+    Begin("a");
+    End();
+#endif
+#ifndef RELEASE
+    Check(1);
+#endif
+#if 0
+    Old();
+#endif
+}
+"""
+
+
+@pytest.mark.parametrize("removed,inactive,expected", [
+    (['Begin("a")', "End()"], [[2, 5]], "PROFILE"),
+    (['Begin("a")', "Gone()"], [[2, 5]], None),  # 一部しか残っていない
+    (['Begin("a")', "Check(1)"], [[2, 5], [6, 8]], None),  # 条件が分かれている
+    (["Check(1)"], [[6, 8]], "RELEASE なし"),
+    (["Old()"], [[9, 11]], None),
+    (['Begin("a")'], [], None),  # 今の構成で有効
+])
+def test_context_guard_needs_every_statement_in_the_same_inactive_block(tmp_path, removed, inactive, expected):
+    unit = {"id": "U1", "lines": [], "statements": [], "removed": removed}
+    result = context_of(tmp_path, [asked("F001", "f", 1, 12, path="a.cpp", changes=[unit], inactive=inactive)],
+                        files={"a.cpp": GUARDED})
+    assert result["functions"]["F001"]["changes"]["U1"]["guard"] == expected
+
+
+def test_context_runs_as_a_process_without_compile_commands(tmp_path):
+    (tmp_path / "a.cpp").write_text("// 説明\nvoid f() {}\n", encoding="utf-8")
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    result = ProcessAnalyzer("behavioral_diff.adapters.cpp_clang").context(
+        tmp_path, tmp_path / "settings.json", {"functions": [asked("F001", "f", 2, 2, path="a.cpp")]})
+    assert result["functions"]["F001"] == {"doc": "説明", "callers": [], "changes": {}, "callers_unresolved": 0,
+                                           "undocumented": False}
+    assert "context" in project.CAPABILITIES
+
+
+@pytest.mark.parametrize("text,expected", [("UI を初期化します。あとで", "UI を初期化"), ("値を返します", "値を返す"),
+                                           ("元へ戻します", "元へ戻す"), ("更新を\n行います", "更新を 行う"),
+                                           ("部品を作ります", "部品を作る"), ("状態を変えます", "状態を変える"),
+                                           ("部品を破棄します", "部品を破棄"), ("お知らせします", "お知らせします"),
+                                           ("状態を空にします", "状態を空にする"), ("幕を薄くします", "幕を薄くする")])
+def test_context_doc_sentence_is_not_cut_in_the_middle_of_a_word(text, expected):
+    assert docs.tidy(text) == expected
+
+
+def callers_of(tmp_path, files, name, scope="", line=1, path="a.cpp"):
+    result = context_of(tmp_path, [asked("F", name, line, line, scope, path=path)], files=files)
+    found = result["functions"]["F"]["callers"]
+    return (None if found is None else [s["name"] for s in found]), result["functions"]["F"]["callers_unresolved"]
+
+
+@pytest.mark.parametrize("files,name,scope,line", [
+    ({"a.cpp": "static void Init() {}\nvoid UseA() {\n  Init();\n}\n",
+      "b.cpp": "static void Init() {}\nvoid UseB() {\n  Init();\n}\n"}, "Init", "", 1),
+    ({"a.cpp": "namespace a { void Run() {} }\nnamespace b { void Run() {} }\nvoid X() {\n  a::Run();\n}\n"},
+     "Run", "a", 1),
+])
+def test_context_cannot_tell_same_name_in_two_files_or_namespaces(tmp_path, files, name, scope, line):
+    found, unresolved = callers_of(tmp_path, files, name, scope, line)
+    assert found is None and unresolved
+
+
+@pytest.mark.parametrize("body,expected,unresolved", [
+    ("  std::vector<int> v;\n  v.clear();\n", [], 0),
+    ("  auto v = Make();\n  v.clear();\n", [], 1),
+    ("  Make().clear();\n", [], 1),
+    ("  Pool pool;\n  pool.clear();\n", ["X"], 0),
+    ("  std::unique_ptr<Pool> pool;\n  pool->clear();\n", ["X"], 0),
+    ("  std::unique_ptr<Pool> pool;\n  pool.clear();\n", [], 0),
+])
+def test_context_only_counts_calls_whose_receiver_is_known(tmp_path, body, expected, unresolved):
+    source = "class Pool { public: void clear(); };\nvoid Pool::clear() {}\nvoid X() {\n" + body + "}\n"
+    assert callers_of(tmp_path, {"a.cpp": source}, "clear", "Pool", 2) == (expected, unresolved)
+
+
+def test_context_skips_vendored_folders_and_puts_tests_last(tmp_path):
+    files = {"src/a.cpp": "void F() {}\nvoid Use() {\n  F();\n}\n",
+             "thirdparty/lib.cpp": "void Lib() {\n  F();\n}\n",
+             "tests/a.cpp": "void TestF() {\n  F();\n}\n"}
+    result = context_of(tmp_path, [asked("F", "F", 1, 1, path="src/a.cpp")], files=files)
+    assert [(s["name"], s["test"]) for s in result["functions"]["F"]["callers"]] == [("Use", False), ("TestF", True)]
+    changed = context_of(tmp_path, [asked("F", "Lib", 1, 3, path="thirdparty/lib.cpp")], files=files, names=["Lib"])
+    assert changed["single"] == ["Lib"]  # 変更されたファイルは、外部ライブラリのフォルダでも読む
+
+
+def test_context_only_calls_a_name_single_when_there_is_one_definition(tmp_path):
+    files = {"a.cpp": "void Once() {}\nvoid Twice() {}\nvoid Twice(int a) {}\nint size() { return 0; }\n"}
+    assert context_of(tmp_path, [], files=files, names=["Once", "Twice", "size", "Nowhere"])["single"] == ["Once"]
+
+
+@pytest.mark.parametrize("body,members", [
+    ("int a, b;", ["a", "b"]),
+    ("int a; std::function<void()> cb;", None),
+    ("int a;\n#ifdef Q\nint q;\n#endif", None),
+    ("void (*cb)(int);", None),
+    ("MACRO() int x;", None),
+    ("public:\n  E() = default;\n  void F() const { g(); }\n  static constexpr int K = 1;\n  int* p{nullptr}, n[4];\n"
+     "  struct In { int z; };\n  std::map<int, int> table = {};\n  float w : 3;", ["K", "p", "n", "table", "w"]),
+])
+def test_context_reads_all_members_or_none(tmp_path, body, members):
+    files = {"a.h": "/// 事\nstruct E {\n" + body + "\n};\n"}
+    assert context_of(tmp_path, [], files=files, types=["E"])["types"]["E"]["members"] == members
+
+
+@pytest.mark.parametrize("body,removed,expected", [
+    ("  x = y + 1;\n", ["x = y"], None),
+    ("  Log(ready);\n  return;\n", [{"kind": "condition", "text": "ready"}, {"kind": "exit", "text": "return"}], None),
+    ("  if (!Stop()) Log();\n", [{"kind": "call", "text": "Stop()"}], None),
+    ("  Foo();\n", ["Foo()", "Foo()"], None),
+    ("  Foo();\n  Foo();\n", ["Foo()", "Foo()"], "DBG"),
+    ("  if (ready) {\n    Go();\n  }\n", [{"kind": "condition", "text": "ready"}, "Go()"], "DBG"),
+    ("  if (ready && on) {\n    Go();\n  }\n", [{"kind": "condition", "text": "ready"}, "Go()"], None),
+    ("  B();\n  A();\n", ["A()", "B()"], None),  # 順序が変わったことを隠さない
+    ("  Foo(aaaa);\n", ["Foo(aa…"], None),
+])
+def test_context_guard_matches_whole_statements_only(tmp_path, body, removed, expected):
+    source = "void f() {\n#ifdef DBG\n" + body + "#endif\n}\n"
+    unit = {"id": "U1", "lines": [], "statements": [], "removed": removed}
+    end = source.count("\n")
+    result = context_of(tmp_path, [asked("F", "f", 1, end, path="a.cpp", changes=[unit], inactive=[[3, end - 2]])],
+                        files={"a.cpp": source})
+    assert result["functions"]["F"]["changes"]["U1"]["guard"] == expected
+
+
+@pytest.mark.parametrize("head,expected", [
+    ("#if A\n  Z();\n#elif B\n", "A なし かつ B"),
+    ("#if A > 1\n  Z();\n#elif B\n", None),
+    ("#if A > 1\n  Z();\n#else\n", None),
+])
+def test_context_guard_names_the_whole_condition_of_later_branches(tmp_path, head, expected):
+    source = "void f() {\n" + head + "  Foo();\n#endif\n}\n"
+    unit = {"id": "U1", "lines": [], "statements": [], "removed": ["Foo()"]}
+    end = source.count("\n")
+    result = context_of(tmp_path, [asked("F", "f", 1, end, path="a.cpp", changes=[unit], inactive=[[2, end - 1]])],
+                        files={"a.cpp": source})
+    assert result["functions"]["F"]["changes"]["U1"]["guard"] == expected
+
+
+def test_context_does_not_say_undocumented_when_it_cannot_tell(tmp_path):
+    header = "struct Player {\n  /// 跳ぶ\n  void Land();\n};\nstruct Other {\n  /// 降りる\n  void Land();\n};\n"
+    source = "void Q(Thing& p) {\n  p.Land();\n}\n"
+    result = context_of(tmp_path, [asked("F", "Q", 1, 3, path="a.cpp", changes=[at("U1", 2, "p.Land()")])],
+                        files={"a.h": header, "a.cpp": source})
+    assert result["functions"]["F"]["changes"]["U1"]["undocumented"] == []
+    assert result["functions"]["F"]["undocumented"] is True  # Q は定義が1つで、説明がないと言える

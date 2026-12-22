@@ -9,14 +9,14 @@ from pathlib import Path
 
 from .behavior import groups, passed, when_text
 from .declared import SAME_DISPLAY, inactive_text, signature_texts
-from .flowchart import views
+from .flowchart import NOTICE_KINDS, views
 
 MATCH = {"added": ("new", "新規関数"), "removed": ("gone", "削除した関数"), "ambiguous": ("mod", "対応が曖昧")}
 WARNING = {"unit_failed": "解析できず", "before_failed": "変更前を解析できず", "unsupported_language": "未対応言語",
            "config_changed": "構成の変更", "outside_changed": "関数外・無効部分の変更", "unresolved_file": "対象を特定できず",
            "outside_unknown": "関数外を比較できず", "input_unchecked": "未確認の入力",
            "unit_one_sided": "片方の版にだけある解析単位", "unclassified_changed": "分類できない変更",
-           "not_analyzed": "解析していないもの"}
+           "not_analyzed": "解析していないもの", "context_failed": "変更の流れの図を作れず"}
 PATH_KINDS = {"condition", "loop", "switch", "case", "exit", "try"}
 
 
@@ -86,6 +86,11 @@ def _summary(r: dict) -> str:
         f'<div class="{c}"><dt>{e(k)}</dt><dd>{e(v)}</dd></div>' for k, v, c in items) + "</dl>"
 
 
+def _warnings_title(warnings: list) -> str:
+    lost = sum(w.get("kind") not in NOTICE_KINDS for w in warnings)
+    return f"未確認の範囲 {lost}件" if lost else f"注意 {len(warnings)}件"
+
+
 def _warnings(warnings: list) -> str:
     if not warnings:
         return ""
@@ -93,7 +98,7 @@ def _warnings(warnings: list) -> str:
         f'<li><b>{e(WARNING.get(w["kind"], w["kind"]))}</b> {code(w["path"]) if w.get("path") else ""} '
         f'{e(w.get("message"))}{_warning_detail(w)}</li>' for w in warnings)
     return (f'<details class="warnings"{" open" if len(warnings) <= 6 else ""}>'
-            f"<summary>未確認の範囲 {len(warnings)}件</summary><ul>{rows}</ul></details>")
+            f"<summary>{_warnings_title(warnings)}</summary><ul>{rows}</ul></details>")
 
 
 def _warning_detail(w: dict) -> str:

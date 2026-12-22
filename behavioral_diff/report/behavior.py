@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .flowchart import TRUNCATED_NOTE, _moved_later, _size, _text, truncated_same
+from .flowchart import TRUNCATED_NOTE, _moved_later, _size, _text, guard_note, truncated_same
 
 MAX_ITEMS = 6
 MAX_NEGATIVES = 2  # これより多い「でないとき」は件数にまとめる
@@ -242,9 +242,13 @@ def _pair_wrapped(nodes: list) -> list:
 
 def _one_sided(f: dict, n: dict, kids: list, when: tuple, rest: int | None) -> list[Row]:
     added = n["op"] == "added"
+    elsewhere = "" if added else guard_note(n)
 
     def row(at, old, new):
-        return Row(f, at, *((old, new) if added else (new, old)), node=n)
+        first, second = (old, new) if added else (new, old)
+        if elsewhere and second in (["何もしない"], ["実行しない"]):
+            second = [f"{elsewhere}実行する"]
+        return Row(f, at, first, second, node=n)
 
     if n["kind"] != "condition":
         rows = [row(when, ["何もしない"], _actions([{**n, "children": kids}], "after" if added else "before", rest))]

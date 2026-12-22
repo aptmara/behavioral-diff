@@ -24,6 +24,17 @@ def truncated_same(before: str, after: str) -> bool:
 
 
 TRUNCATED_NOTE = "（省略された後半が異なります）"
+# 欠落ではなく、流れの図を作れなかっただけの警告
+NOTICE_KINDS = frozenset({"context_failed"})
+
+
+def guard_note(entry: dict) -> str:
+    """削除された文が、ほかのビルドに #if で残っているときの言い方。なければ空。"""
+    condition = entry.get("guard")
+    if not isinstance(condition, str) or not condition:
+        return ""
+    condition = " ".join(condition.split()).replace("`", "'")
+    return f"{condition if len(condition) <= 60 else condition[:59] + '…'} のビルドだけに"
 
 
 @dataclass
@@ -361,7 +372,7 @@ def _join(line: list) -> list:
 
 
 def _tag(n: dict) -> str:
-    return "既存の処理" if n.get("moved") else OP.get(n["op"], "")
+    return "既存の処理" if n.get("moved") else escape(guard_note(n)) or OP.get(n["op"], "")
 
 
 def _where(n: dict) -> str:

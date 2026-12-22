@@ -5,17 +5,21 @@ from __future__ import annotations
 import ast
 import random
 import time
+from collections import namedtuple
 from pathlib import Path
 
 from behavioral_diff.core import facts, treediff
 from behavioral_diff.core.changes import build_changes, candidate_values
-from behavioral_diff.core.compare import AdapterRun, build_report, short_name
+from behavioral_diff.adapters.process_analyzer import ProcessAnalyzer
+from behavioral_diff.core.compare import AdapterRun, _always_inactive, build_report, short_name
+from behavioral_diff.core.context import add_context, flat, node_at, units
+from behavioral_diff.core.ports import AnalyzerError
 from behavioral_diff.core.facts import FactsError, parse_extract, parse_plan
 from behavioral_diff.core.match import aggregate, match
 from behavioral_diff.core.ports import ChangedFile
 from behavioral_diff.core.select import select
 from behavioral_diff.report.summary_md import render_summary
-from support import compare_op, flatten, function, node
+from support import compare_op, flatten, function, node, run_compare, settings
 
 import pytest
 
@@ -722,3 +726,128 @@ def test_one_function_in_two_configs_is_counted_once():
     (changed,) = report["functions"]
     assert changed["inactive_changes"] == [{"side": "before", "start": 3, "end": 5},
                                            {"side": "after", "start": 3, "end": 5}]
+
+
+# ---- context
+
+
+def flow_node(op, text, *children, kind="call", line=1, **extra):
+    where = {"line": line, "text": text}
+    return {"op": op, "kind": kind, "slot": "body", "before": None if op == "added" else where,
+            "after": None if op == "removed" else where, "children": list(children), **extra}
+
+
+def context_report(flow, capabilities=("context",)):
+    changes = [{"kind": f"{n['kind']}_{n['op']}", "before": n["before"], "after": n["after"]}
+               for n in flow if n["op"] != "same"]
+    where = {"path": "a.cpp", "start": 1, "end": 9}
+    return {"adapters": [{"capabilities": list(capabilities)}], "warnings": [], "functions": [
+        {"id": "F001", "short_name": "Player::Jump", "match": "same_signature", "before": where, "after": where,
+         "flow": flow, "changes": changes, "after_returns": "void"}]}
+
+
+def test_every_changed_node_belongs_to_exactly_one_unit():
+    rng = random.Random(7)
+
+    def build(depth):
+        out = []
+        for _ in range(rng.randint(0, 4)):
+            if rng.random() < 0.15:
+                out.append({"op": "fold", "slot": "body", "count": 1})
+                continue
+            kids = build(depth + 1) if depth < 3 else []
+            op = rng.choice(["added", "removed", "changed", "same"])
+            out.append(flow_node(op, rng.choice("abc"), *kids, kind=rng.choice(["call", "condition", "exit"]),
+                                 moved=op == "same" and rng.random() < 0.5))
+        return out
+
+    for _ in range(300):
+        flow = build(0)
+        covered = []
+        for unit in units(flow):
+            for side in ("before", "after"):
+                for n in flat([node_at(flow, p) for p in unit[side]]):
+                    if n["op"] != "same":
+                        covered.append(id(n))
+        changed = [id(n) for n in flat(flow) if n["op"] != "same"]
+        assert set(covered) == set(changed)  # 「変更」は新旧の両方に入るので、重なりは数えない
+
+
+def test_context_asks_each_side_once_and_marks_guarded_removals():
+    report = context_report([flow_node("removed", "Begin()"), flow_node("added", "Other()", line=2)][:1])
+    calls = []
+
+    def call(side, request):
+        calls.append((side, request))
+        unit = {"guard": "PROFILE"} if side == "after" else {"guard": None}
+        return {"functions": {"F001": {"changes": {"U1": unit}}}, "outer": {}, "types": {}, "present": []}
+
+    add_context(report, {"F001": [[3, 5]]}, call)
+    assert [side for side, _ in calls] == ["after", "before"]
+    after = calls[0][1]["functions"][0]
+    assert after["changes"][0]["removed"] == [{"kind": "call", "text": "Begin()"}] and after["inactive"] == [[3, 5]]
+    assert (after["scope"], after["name"]) == ("Player", "Jump")
+    function_ = report["functions"][0]
+    assert function_["flow"][0]["guard"] == "PROFILE" and function_["changes"][0]["guard"] == "PROFILE"
+    assert report["context"]["units"][0]["before"] == [[0]] and report["warnings"] == []
+
+
+@pytest.mark.parametrize("fault", ["raise", "broken", "unsupported"])
+def test_context_failure_leaves_one_warning_and_the_comparison(fault):
+    report = context_report([flow_node("added", "A()")], () if fault == "unsupported" else ("context",))
+
+    def call(side, request):
+        if fault == "raise":
+            raise AnalyzerError("context: 30秒の時間切れ")
+        return {"functions": []}
+
+    add_context(report, {}, call)
+    assert report["context"] is None and len(report["functions"]) == 1
+    assert [w["kind"] for w in report["warnings"]] == ["context_failed"]
+
+
+def test_context_is_not_called_without_changes_to_draw():
+    report = context_report([], ())
+    add_context(report, {}, lambda *a: pytest.fail("呼ばない"))
+    assert report["context"] is None and report["warnings"] == []
+
+
+@pytest.mark.parametrize("fault", [None, "crash"])
+def test_compare_stores_context_and_keeps_the_exit_code(tmp_path, monkeypatch, fault):
+    old = function("F", [node("call", "A()")])
+    new = function("F", [node("call", "B()")])
+    after = settings(["src/a.cpp"], [new], **({"fault": {"context": fault}} if fault else {}))
+    code, report, summary = run_compare(tmp_path, monkeypatch, {"src/a.cpp": "1"}, {"src/a.cpp": "2"},
+                                        settings(["src/a.cpp"], [old]), after)
+    assert code == 0 and report["summary"]["changed"] == 1
+    assert (report["context"] is None) == bool(fault)
+    assert [w["kind"] for w in report["warnings"]] == (["context_failed"] if fault else [])
+    assert "欠落があります" not in summary  # 比較は欠けていない
+
+
+@pytest.mark.parametrize("flow_,kinds", [
+    ([flow_node("removed", "Lock()"), flow_node("same", "Write()"), flow_node("added", "Lock()")], ["order"]),
+    ([flow_node("added", "Free()"), {"op": "fold", "slot": "body", "count": 2}, flow_node("removed", "Free()")],
+     ["order"]),
+    ([flow_node("removed", "A()"), flow_node("removed", "B()"), flow_node("added", "B()"), flow_node("added", "A()")],
+     ["order", "order"]),
+    ([flow_node("removed", "A()"), flow_node("added", "A()")], ["same"]),
+    ([flow_node("changed", "Foo(" + "a, " * 60 + "…")], ["edit"]),
+])
+def test_reorder_and_cut_off_statements_are_not_the_same_writing(flow_, kinds):
+    assert [u["kind"] for u in units(flow_)] == kinds
+
+
+def test_inactive_lines_must_be_inactive_in_every_unit():
+    Range = namedtuple("Range", "start end")
+    found = {"K1": (1, [Range(3, 8)]), "K2": (1, [Range(5, 10)])}
+    assert _always_inactive(found) == [(5, 8)]
+    assert _always_inactive({**found, "K3": (1, [])}) == []
+
+
+def test_context_has_its_own_shorter_timeout(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ProcessAnalyzer, "_run", lambda self, *a: seen.append(a[-1]))
+    for timeout in (1800, 60):
+        ProcessAnalyzer("x", timeout=timeout).context(Path("."), Path("."), {})
+    assert seen == [300, 60]

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from .behavior import groups, passed, when_text
 from .declared import SAME_DISPLAY, inactive_text, signature_texts
-from .flowchart import TRUNCATED_NOTE, truncated_same
+from .flowchart import NOTICE_KINDS, TRUNCATED_NOTE, guard_note, truncated_same
 
 MAX_ROWS = 200
 MAX_CELL_CHANGES = 5
@@ -40,11 +41,21 @@ def escape(value) -> str:
     return "".join(result).replace("://", "&#58;//")  # URL の自動リンクを防ぐ
 
 
+def comment_text(value, limit: int = 300) -> str:
+    """PR コメントに置く文字列。長さを切ってからエスケープする。"""
+    text = " ".join(str(value).split())
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    # www. の自動リンクと GH-番号 の参照も防ぐ。バックスラッシュや実体参照は <code> の中でも解釈される
+    text = re.sub(r"(?i)(www)\.", r"\1&#46;", escape(text))
+    return re.sub(r"(?i)(gh-)(?=\d)", "\\1\u200b", text)
+
+
 def has_missing(report: dict) -> bool:
     """解析できていない範囲があるか。コンパイル条件の変更だけの警告は数えない。"""
     summary = report["summary"]
     return bool(summary["units_failed"] or summary["unsupported_files"]
-                or any(w["kind"] != "config_changed" for w in report["warnings"]))
+                or any(w["kind"] not in NOTICE_KINDS | {"config_changed"} for w in report["warnings"]))
 
 
 def empty_text(report: dict) -> str:
@@ -69,7 +80,7 @@ def _change_text(change: dict) -> str:
     elif after:
         text = f"追加: {escape(after['text'])}"
     else:
-        text = f"削除: {escape(before['text'])}"
+        text = f"{escape(guard_note(change)) or '削除'}: {escape(before['text'])}"
     if change.get("descendants"):
         text += f"（内側の文 {int(change['descendants'])}件）"
     if change.get("context"):
@@ -172,6 +183,8 @@ def _flow_lines(entries: list, depth: int, lines: list) -> None:
                 text += TRUNCATED_NOTE
         label = {"then": "", "body": "", "else": "else: ", "case": "", "catch": "catch: ", "lambda": "lambda: "}
         note = "（移動）" if entry.get("moved") else ""
+        if guard_note(entry):
+            note += f"（{_pre(guard_note(entry))}）"
         lines.append(f"{_MARKS[entry['op']]} {indent}{label.get(entry.get('slot'), '')}{_pre(entry['kind'])}: {text}{note}")
         _flow_lines(entry.get("children", []), depth + 1, lines)
 
@@ -192,7 +205,8 @@ def render_summary(report: dict) -> str:
            f"未対応言語 {summary['unsupported_files']}ファイル ｜ 関数外・無効部分の未解析の変更 {summary['outside_changed']}ファイル", "",
            "> 静的解析によるコード構造の変化です。コードは実行していません（未実行）。"]
     if missing:
-        out += ["", f"> **欠落があります（{len(report['warnings'])}件の警告）。解析できていない範囲については、差分の有無を判断できません。**"]
+        lost = sum(w["kind"] not in NOTICE_KINDS for w in report["warnings"])
+        out += ["", f"> **欠落があります（{lost}件の警告）。解析できていない範囲については、差分の有無を判断できません。**"]
     before = comparison.get("before_label") or str(comparison.get("before", ""))[:10]
     after = comparison.get("after_label") or str(comparison.get("after", ""))[:10]
     out += ["", f"比較: {escape(before)} → {escape(after)}", ""]

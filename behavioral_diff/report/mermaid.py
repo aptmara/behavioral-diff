@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 from ..core.treediff import always_ends, leaves, stays
 from .behavior import SAME_TEXT
-from .flowchart import OP, _ending, _may_fall, _size, _text, _uncountable, _width, _wrap, project, truncated_same
+from .flowchart import OP, _ending, _may_fall, _size, _text, _uncountable, _width, _wrap, guard_note, project, truncated_same
 
 MAX_FLOW = 2_000  # これより多い文の木は描かない
 MAX_BOXES = 45  # 1枚の箱の上限。超えると描かない
@@ -80,7 +80,8 @@ def _lines(text: str, width: float) -> list:
 
 def _statement(n: dict, width: float) -> list:
     if n["op"] != "changed":
-        return _lines(_cut(_text(n)), width)
+        note = guard_note(n)
+        return _lines(_cut(_text(n)), width) + ([note] if note else [])
     before, after = n["before"]["text"], n["after"]["text"]
     if before == after:
         return _lines(_cut(after), width) + ["（省略された後半が異なります）" if truncated_same(before, after)

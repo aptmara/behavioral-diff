@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import re
 
+from . import stories
 from .behavior import groups, passed, when_text
 from .declared import SAME_DISPLAY, inactive_text, signature_texts
-from .flowchart import TRUNCATED_NOTE, truncated_same
+from .flowchart import NOTICE_KINDS, TRUNCATED_NOTE, truncated_same
 from .mermaid import MAX_CELLS, change_map, changes_flow, flow_chart
-from .summary_md import empty_text, escape, has_missing
+from .summary_md import comment_text as _text, empty_text, has_missing
 
 MARKER = "<!-- behavioral-diff -->"
 MAX_LENGTH = 60_000  # GitHub の上限は 65,536 文字
@@ -23,7 +24,6 @@ MAX_LISTED = 30
 MAX_LIST_LENGTH = 8_000
 MAX_UNITS = 5
 ONE_SIDED = (("added", "新規関数", "after"), ("removed", "削除した関数", "before"))
-MAX_TEXT = 300
 MAX_UNCHECKED = 20
 MAX_UNCHECKED_TEXT = 120
 MAX_UNCHECKED_LENGTH = 15_000
@@ -40,15 +40,6 @@ MAX_NOTES = 30  # シグネチャや無効な部分の一覧の行数
 MAX_NOTES_LENGTH = 8_000
 MAX_OPEN_SIGNATURES = 3
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-
-
-def _text(value, limit: int = MAX_TEXT) -> str:
-    text = " ".join(str(value).split())
-    if len(text) > limit:
-        text = text[:limit - 1] + "…"
-    # www. の自動リンクと GH-番号 の参照も防ぐ。バックスラッシュや実体参照は <code> の中でも解釈される
-    text = re.sub(r"(?i)(www)\.", r"\1&#46;", escape(text))
-    return re.sub(r"(?i)(gh-)(?=\d)", "\\1\u200b", text)
 
 
 def _say(text: str) -> str:
@@ -360,6 +351,11 @@ def _join(lines: list) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")  # 対になっていないサロゲートは送れない
 
 
+def _unchecked_warnings(report: dict) -> list:
+    """未確認の範囲になる警告。"""
+    return [w for w in report["warnings"] if w["kind"] not in NOTICE_KINDS | {"config_changed"}]
+
+
 def _head(report: dict) -> list:
     """目印、件数、未確認の範囲と構成の変化。"""
     summary = report["summary"]
@@ -370,16 +366,19 @@ def _head(report: dict) -> list:
     head = [MARKER, "## Behavioral Diff", "",
             f"**変更した関数 {count['changed']} ｜ 新規関数 {count['added']} ｜ 削除した関数 {count['removed']}**"
             f"{hidden} ｜ 解析できた単位 {count['units_ok']} / {count['units_total']}", ""]
-    warnings = [w for w in report["warnings"] if w["kind"] != "config_changed"]
+    warnings = _unchecked_warnings(report)
     if has_missing(report):
         number = len(warnings) or count["units_failed"] + count["unsupported_files"]
         head += [f"> **未確認の範囲 {number}件。この範囲については、差分の有無を判断できません。**", ""]
-    if len(warnings) < len(report["warnings"]):
+    if any(w["kind"] == "config_changed" for w in report["warnings"]):
         units = list(dict.fromkeys(u for c in report.get("config_changes", []) for u in c["units"]))
         names = ", ".join(_text(u, MAX_UNCHECKED_TEXT) for u in units[:MAX_UNITS])
         more = " ほか" if len(units) > MAX_UNITS else ""
         affected = f"（影響する解析単位 {len(units)}件: {names}{more}）" if units else ""
         head += [f"コンパイル条件などの構成が変わりました{affected}", ""]
+    for warning in [w for w in report["warnings"] if w["kind"] == "context_failed"][:1]:
+        reason = _text(warning.get("detail") or warning.get("message"), MAX_UNCHECKED_TEXT)
+        head += [f"変更の流れの図は作れませんでした（{reason}）", ""]
     return head
 
 
@@ -395,7 +394,8 @@ def render_comment(report: dict, run_url: str) -> str:
     head = _head(report)
     footer = _comparison(report, run_url)
     listed = _listed(functions)
-    unchecked = _unchecked([w for w in report["warnings"] if w["kind"] != "config_changed"])
+    unchecked = _unchecked(_unchecked_warnings(report))
+    story = None
     if not functions:
         body = [empty_text(report), ""]
     elif all(map(_one_sided, functions)):
@@ -407,15 +407,21 @@ def render_comment(report: dict, run_url: str) -> str:
         targets = [f for f in functions if not _one_sided(f)]
         notes = _length(_signatures(targets)) + (MAX_NOTES_LENGTH + 200 if _inactive_list(targets) else 0)
         room -= notes
+        story = stories.render(report, room - MIN_CHARTS_LENGTH)
+    if story:  # 流れの図は「変更マップ」の位置に置き、関数ごとのフローチャートと変更マップは出さない
+        head += ["### 変更マップ", "", *story.lines]
+        body = _inactive_list(targets) + _signatures(targets) + _behavior(functions, room - _length(story.lines))
+    elif functions and not all(map(_one_sided, functions)):
         drawn: dict = {}
         few = _charts(functions, min(MIN_CHARTS_LENGTH, room // 2), drawn)
         table = _behavior(functions, room - _length(few) + notes)
         # 表に使わなかった分を図に回す。図の前後の文の分も空けておく
         spare = min(MAX_CHARTS_LENGTH, room - _length(table) - CHART_TEXT)
         body = (_charts(functions, spare, drawn) if spare > MIN_CHARTS_LENGTH else few) + table
-    room = MAX_LENGTH - _length(head + body + listed + unchecked + footer)
-    head += _map(functions, room)
-    return _join(head + body + listed + unchecked + footer)
+    if not story:
+        head += _map(functions, MAX_LENGTH - _length(head + body + listed + unchecked + footer))
+    text = _join(head + body + listed + unchecked + footer)
+    return text if len(text) <= MAX_LENGTH else render_too_large(report, run_url)
 
 
 def render_too_large(report: dict, run_url: str) -> str:

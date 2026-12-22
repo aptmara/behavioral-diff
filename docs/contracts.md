@@ -9,6 +9,7 @@
 ```
 python -m behavioral_diff.adapters.cpp_clang plan    --root DIR --settings FILE --out FILE
 python -m behavioral_diff.adapters.cpp_clang extract --root DIR --settings FILE --request FILE --out FILE [--jobs N]
+python -m behavioral_diff.adapters.cpp_clang context --root DIR --settings FILE --request FILE --out FILE
 ```
 
 `--settings` はアダプタ固有の設定JSON。核は中身を解釈しない。C++アダプタでは次を使う。
@@ -61,10 +62,46 @@ python -m behavioral_diff.comment
 - 関数が2,000件、flow の節が200,000件を超える場合は、件数とリンクだけにする。
 - コメントは、先頭が `<!-- behavioral-diff -->` で `github-actions[bot]` が書いた最後のものを更新する。本文は60,000文字以内。
 - 未確認の範囲の一覧は、同じ `message` の警告を1行にまとめ、件数と対象（`path（detail）`、1行20件まで）を出す。長さが足りなければ対象を減らし、入らない内容は「ほかN種類 M件」にする。件数は省かない。
+- `context` があるときは、「変更の流れ」の図（下の「流れの図」）を「変更マップ」の位置に置き、関数ごとの折りたたみのフローチャートと変更マップは出さない（詳しいレポートには残る）。宣言が変わった関数の表、図に出ないプリプロセッサの変更の一覧、「動作差分」の表は残す。`context` がない、壊れている、描く変更がないときは、次の項の表示にする。
 - 図は Mermaid で書く。変更マップ（ファイルごと、2関数以上のとき）と、変更した関数のフローチャート（最大30関数、合計 45,000 文字まで）を載せる。変更のない処理は1つにまとめ、変更は省かない。ラベルの記号は、英数字に挟まれた `_` などを除いて文字コードにする。
   - 箱が30個を超えるか、見積もった幅が広い図は、入れ子の並び（条件の枝、繰り返し、try、分岐先、ラムダの中など）を別の図に切り出し、元の図には「変更あり（変更した文 N件）図2に続く」の箱を置く（移動しただけの既存の文は「囲みが変わった既存の処理 M件」として別に数え、0件のほうは書かない）。入れ子でない長い並びは途中で区切り、「図1の続き」にする。下へ抜ける線と break の線は、切り出した先を描いた結果（通る版）に合わせる。どの版も下へ抜けない箱には、抜け方が1種類なら「■ この中で終了」（関数の終了）「■ 次の繰り返しへ」「■ 例外を投げる」（同じ関数で捕まる例外）「■ 指定の場所へ移る」、混ざるなら「■ この後の処理へは進まない」と書く（そこへ来る版がなければ何も書かない）。片方の版だけが break で抜けるときは点線で「変更前（変更後）は途中で抜ける」、必ず break するときは「繰り返し・分岐を抜ける」、それ以外は「途中で抜ける場合」と書く。関数1つの図は最大16枚。16枚に収まらなければ幅の目安を緩める（コメントでは縮んで表示される）。それでも収まらない関数と、深すぎる関数は描かず、名前を出して詳しいレポートに任せる。
   - 最初に開いて見せるのはレポートの順で最大2関数（図の合計が 3,000 文字以下のもの）。残りは関数ごとの折りたたみにする。件数や長さが足りなければ短いものから選び、表示はレポートの順にする。2枚目以降の図の前には、どの図のどの文の中かを書く。
 - 終了値は `0`（投稿、または何もしない）、`1`（権限不足や API の失敗）。
+
+### context の要求と出力
+
+`capabilities` に `context` があるアダプタだけに、比較のあと版ごとに1回呼ぶ。C++ の読み取りはアダプタだけが行う。libclang と compile_commands は使わない。対象は `--root` 内の対応拡張子のファイル（git 管理下。git が使えなければ走査し、`.behavioral-diff` は除く）。同梱の外部ライブラリとみなすフォルダ（`thirdparty`、`third_party`、`3rdparty`、`external`、`extern`、`vendor`、`deps`、`_deps`）は除く。ただし要求した関数のあるファイルは読む。制限時間は1回300秒（`--timeout` がそれより短ければそちら）。
+
+```json
+{"functions":[{"id":"F001","scope":"Player","name":"CanJump","path":"src/a.cpp","start":27,"end":31,
+    "inactive":[[40,44]],
+    "changes":[{"id":"U1","lines":[28],"statements":[{"line":28,"kind":"condition","text":"a > 0"}],
+                "replaced":true,"removed":[{"kind":"call","text":"Old()"}]}]}],
+ "names":["MakeEvent"],"types":["CollisionEvent"]}
+```
+
+- `changes` の1件は、並んだ追加・削除・変更の節のひとかたまり（単位）。`lines` と `statements` はその版の節。`replaced` は新旧の両方に節がある単位。`removed`（削除だけの単位の文の種類と表示。文字列だけも受け付け、呼び出しとみなす）と、関数の `inactive`（その関数を含む**すべての**解析単位で無効な行の範囲）は、変更後の版にだけ付ける。
+- `names` は、要求した関数の中にあるか（コメントと文字列を除く）と、定義が1つかを調べる名前。
+
+```json
+{"functions":{"F001":{"doc":"…","callers":[{"name":"Game::Tick","path":"src/g.cpp","line":12,"test":false,"chain":[]}],
+   "callers_unresolved":0,"undocumented":false,
+   "changes":{"U1":{"chain":[{"kind":"loop","text":"bodies の1つごと","doc":null,"count":"bodies"}],
+     "docs":["…"],"undocumented":["Foo"],"next":"// …","guard":null,"types":["CollisionEvent"]}}}},
+ "outer":{"Game::Tick":{"doc":null,"callers":[]}},
+ "types":{"CollisionEvent":{"doc":"衝突イベント","members":["entityA"]}},
+ "present":["MakeEvent"],
+ "single":["MakeEvent"]}
+```
+
+- `callers` は、呼び出し先がこの関数と言える呼び出しだけを返す（受け手の型が宣言から分かる、クラス内からの呼び出し、`クラス::` つきなど）。言えない呼び出しは捨てずに `callers_unresolved` に数える。`null` は「特定できない」で、同じ（所属, 名前）の定義が複数のファイルか名前空間にあるか、同じ名前の別の関数があって1つも決められないとき。空の配列は「見つからない」。`name` はファイルの直下からの呼び出しで `null`。`test` はテストのファイルからの呼び出しで、本番のコードより後に並べ、数には含める。
+- `undocumented` は、定義が1つに決まり、説明コメントがないと言えるときだけ `true`。決められない・調べていないものは `false`（`changes[].undocumented` も同じ基準）。
+- `single` は、`names` のうちリポジトリの定義が1つだけの名前（標準ライブラリにもある名前は含めない）。「新しい関数」と示すのはこれに限る。
+- `outer` は、呼び出し元を最大5段たどるのに要る関数。名前は `クラス::関数`（名前空間は含めない）。
+- `step.kind` は `loop` か `if`（`else` は「X でない」の `if`）。`text` は表示する文。
+- `next` は、最後の変更の次にあるコメントか文の表示（関数の終わりは「関数の終わり」）。
+- `guard` は、`removed` の文の全部が、同じ条件の無効な `#if` の中に残るときの条件（`ifdef X` は `X`、`ifndef X` は `X なし`、`#if 0` は付けない。`#elif B` は `A なし かつ B` で、前の条件を言葉にできなければ付けない）。文は始まり（直前が `;` `{` `}` か区切り）から `;` まで、条件は `if (` から対応する `)` までの全体が一致し、同じ文は個数分ないと付けない。`…` で切れた文を含む単位には付けない。
+- `types[].members` は、型の定義が1つに決まらないか、読めない宣言が1つでもあるとき（型の中に括弧がある項目、`#if` などの指示行、関数ポインタなど）`null`。
 
 ### plan の出力
 
@@ -141,6 +178,17 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 
 複合文の波かっこ自体は節にしない。
 
+### 流れの図（PR コメント）
+
+- 1つの変更を、呼び出し元 → 関数（ソースの説明つき）→ くり返し・条件 → 赤（変更前）と緑（変更後）の順の1枚にする。色は赤・緑・白だけで、凡例は1行。
+- このPRで初めて現れた（なくなった）名前を共有する変更は、関数をまたいで1枚にする。1つの関数だけで終わる変更も同じ形で描く。複数の関数の変更が先、次に単独を大きい順。図は最大6枚、合計45,000文字、1枚6か所。
+- 描かなかった変更は、種類・関数・か所の数を必ず書く（「書き方は同じ」の種類は4つまで並べ、残りは「ほか N種類（Mか所）」）。説明コメントがないと言える名前は「ソースに説明コメントがない: …」とし、説明を作文しない。
+- 同じ文が消えて増え、間に変わらない文があるか前後が入れ替わったものは、順序の変更（`order`）として図に出す。
+- 「X のビルドでだけ動くようになった処理」の題は、まとまりの全部が同じ条件のときだけ。混ざるときは、囲まれた数とほかの数を分けて書く。
+- 変わっていない条件が折り返して2行を超えるときは、赤・緑の箱に入れず白い箱にする。
+- 描く側は flow から単位を作り直し、`context.units` と合わなければ図を出さない。
+- `context` は信頼できない入力なので、型・長さ・件数を検査し、ラベルはすべてエスケープする。
+
 ## 2. report.json
 
 ```json
@@ -179,10 +227,13 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
     },
     "observations":[]
   }],
-  "declarations":[], "config_changes":[]
+  "declarations":[], "config_changes":[],
+  "context": null
 }
 ```
 
+- `context`: 流れの図の材料。`null` か、`{"units":[…],"before":{…},"after":{…}}`。`before`・`after` は `context` の出力（対象がない版は `{}`）。`units` の1件は `{"id":"U1","function":"F001","kind":"edit|added|removed|same|guard|order","before":[経路…],"after":[経路…]}` で、経路は `flow` の子の添字の列（`[2,0]` は3番目の節の1番目の子）。追加・削除の関数と、`flow` が空の関数は単位を持たない。アダプタが `context` を申告しないとき、呼び出しが失敗・時間切れのとき、出力が違反のときは `null` にし、`context_failed` の警告を1件出す（比較は続け、終了値は変えない。単位がなければ呼ばず、警告も出さない）。
+- `changes[].guard` と `flow` の節の `guard`: 削除された文が、今の構成で無効な `#if` の中に残っている条件。あるものだけに付ける。表示では「削除」ではなく「X のビルドだけに」と示す。件数は変えない。
 - `before_display`・`after_display`: 新旧それぞれの表示名。ない側は null。
 - `before_returns`・`after_returns`: 新旧それぞれの戻り値の型の表示。ない側と、アダプタが `returns` を出さない関数は null。
 - `inactive_changes`: `{"side":"before"|"after","start":行,"end":行}` の一覧。`inactive` の `shape` の列を新旧で順に組にし、相手にないものと、順序や前後の文との位置関係が変わったものを載せる。相手がある項目でも、対応した文との前後関係（項目の開始行が、文の開始行・終了行の前か後か）が変わったものは新旧の両方を載せる。比較は新旧に共通する解析単位ごとに行って和をとる（共通の単位がなければ代表の関数どうし）。新旧の `tokens` が同じ関数は空にする。項目や節が多すぎて比べられない場合は全項目を載せる。同じ側で隣り合う・重なる範囲はまとめる。追加・削除の関数は、ある側の無効な領域をすべて載せる（指示行は除く）。差がなければ空。`changes` の件数には数えない。
@@ -190,7 +241,8 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 - `configs`（最上位）: `{id, adapter, before, after}`。`functions.configs` の参照先。
 - `unresolved_accesses` の要素は、どちらの版にあるかを `side`（`before`・`after` の配列）で持つ。
 - `match`: same_signature、signature_changed、added、removed、ambiguous。added と removed では、ない側の `before`・`after`・`branches` の値を null にする。
-- `warnings.kind`: unit_failed、before_failed、unsupported_language、config_changed、outside_changed、unresolved_file、outside_unknown、input_unchecked、unit_one_sided、unclassified_changed、not_analyzed。
+- `warnings.kind`: unit_failed、before_failed、unsupported_language、config_changed、outside_changed、unresolved_file、outside_unknown、input_unchecked、unit_one_sided、unclassified_changed、not_analyzed、context_failed。
+  - `context_failed`: 流れの図の材料を作れなかった。比較の結果は欠けていないので、「未確認の範囲」と欠落の判定には数えない。PR コメントには「変更の流れの図は作れませんでした（理由）」の1行を出す。
   - `outside_changed`: 関数外、または今の構成で無効な部分（C++の無効な `#if` 側など）の変更。追加・削除されたファイルは、ある側の `outside_shape` があれば出す。
   - `outside_unknown`: 新旧にパスがあるのに `outside_shape` が片方にしかなく、関数外を比較できない。解析の失敗を示したファイルには重ねない。
   - `input_unchecked`: 選んだ単位の `inputs` に、新旧で内容が違うか片方の版にしかないパスがあり、`files` にも他の警告にも現れない（Git の差分に出ない作業ツリーの変更、対象外の拡張子、生成ヘッダーなど）。内容が同じ改名は除く。件数が多くても種類ごとに1件にまとめる。`path` は1件のときだけ。

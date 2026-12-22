@@ -31,6 +31,9 @@ def _kill(process: subprocess.Popen) -> None:
     process.wait()
 
 
+CONTEXT_TIMEOUT = 300
+
+
 class ProcessAnalyzer:
     def __init__(self, module: str, timeout: float = 1800, max_output: int = MAX_OUTPUT_BYTES):
         self.module = module
@@ -44,7 +47,12 @@ class ProcessAnalyzer:
                 jobs: int | None = None) -> object:
         return self._run("extract", root, settings, {"units": list(units), "files": list(files)}, jobs)
 
-    def _run(self, operation: str, root: Path, settings: Path, request: dict | None, jobs: int | None) -> object:
+    def context(self, root: Path, settings: Path, request: dict) -> object:
+        # 図の材料だけのために比較全体を長く待たせないように、制限時間は短くする
+        return self._run("context", root, settings, request, None, min(CONTEXT_TIMEOUT, self.timeout))
+
+    def _run(self, operation: str, root: Path, settings: Path, request: dict | None, jobs: int | None,
+             timeout: float | None = None) -> object:
         with tempfile.TemporaryDirectory(prefix="behavioral-diff-", ignore_cleanup_errors=True) as temp:
             work = Path(temp)
             out = work / "out.json"
@@ -61,7 +69,7 @@ class ProcessAnalyzer:
             env["PYTHONPATH"] = os.pathsep.join(
                 p for p in (str(_PACKAGE_PARENT), env.get("PYTHONPATH")) if p)
             env["PYTHONUTF8"] = "1"
-            self._wait(operation, command, env, work, out)
+            self._wait(operation, command, env, work, out, timeout or self.timeout)
             try:
                 if out.stat().st_size > self.max_output:
                     raise AnalyzerError(f"{operation}: 出力が上限を超えました")
@@ -69,7 +77,7 @@ class ProcessAnalyzer:
             except (OSError, ValueError, RecursionError, MemoryError) as error:
                 raise AnalyzerError(f"{operation}: 出力を読めません: {type(error).__name__}: {error}") from error
 
-    def _wait(self, operation: str, command: list, env: dict, work: Path, out: Path) -> None:
+    def _wait(self, operation: str, command: list, env: dict, work: Path, out: Path, timeout: float) -> None:
         log = work / "log.txt"
         with open(log, "wb") as stream:
             try:
@@ -78,7 +86,7 @@ class ProcessAnalyzer:
                                            stdout=stream, stderr=stream, start_new_session=os.name != "nt")
             except OSError as error:
                 raise AnalyzerError(f"{operation}: 起動できません: {error}") from error
-            deadline = time.monotonic() + self.timeout
+            deadline = time.monotonic() + timeout
             try:
                 while True:
                     try:
@@ -86,7 +94,7 @@ class ProcessAnalyzer:
                         break
                     except subprocess.TimeoutExpired:
                         if time.monotonic() > deadline:
-                            raise AnalyzerError(f"{operation}: {self.timeout:g}秒の時間切れ") from None
+                            raise AnalyzerError(f"{operation}: {timeout:g}秒の時間切れ") from None
                         written = 0
                         for path in (out, log):
                             try:  # 書き込み中は、存在していても調べられないことがある

@@ -42,6 +42,10 @@ class LanguageAnalyzer(Protocol):
     def extract(self, root: Path, settings: Path, units: Sequence[str], files: Sequence[str],
                 jobs: int | None = None) -> object: ...
 
+    def context(self, root: Path, settings: Path, request: dict) -> object:
+        """capabilities に context があるアダプタだけに呼ぶ。"""
+        ...
+
 
 class ReportWriter(Protocol):
     def write(self, report: dict, out_dir: Path) -> Path: ...

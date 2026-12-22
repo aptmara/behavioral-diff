@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import time
 import subprocess
 import sys
 import threading
@@ -18,7 +19,12 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from behavioral_diff import comment
-from behavioral_diff.report import comment_md, flowchart
+from behavioral_diff.core import facts, treediff
+from behavioral_diff.core.context import Plan, units as split_units
+from behavioral_diff.core.labels import short
+from behavioral_diff.report import comment_md, flowchart, stories
+from behavioral_diff.report.html import render as render_html
+from behavioral_diff.report.summary_md import render_summary
 from behavioral_diff.report import mermaid
 from behavioral_diff.report.comment_md import MARKER, MAX_LENGTH, render_comment
 
@@ -1139,3 +1145,310 @@ def test_many_long_kinds_of_warnings_stay_within_limit():
 def test_declaration_change_is_not_called_a_type_change():
     body = render_comment(report([signature("A", "A()", "A()", flow=[])]), RUN_URL)
     assert "関数の宣言を変更" in body and "引数や戻り値" not in body
+
+
+# ---- 変更の流れの図
+
+
+def with_context(functions, change=None, info=None, warnings=()):
+    """functions の変更を単位に分け、空の context を付けた report。change と info で中身を足す。"""
+    for i, f in enumerate(functions):
+        f["id"] = f"F{i}"
+    value = report(functions, warnings)
+    units = Plan(functions, {}).units
+    sides = {side: {"functions": {}, "outer": {}, "types": {}, "present": []} for side in ("before", "after")}
+    for unit in units:
+        for side in sides.values():
+            entry = side["functions"].setdefault(unit["function"], {"doc": None, "callers": [], "changes": {}})
+            entry.update(info or {})
+            entry["changes"][unit["id"]] = dict(change or {})
+    value["context"] = {"units": units, **sides}
+    return value
+
+
+def split_units_of(value) -> list:
+    return [u for f in value["functions"] if f["match"] not in ("added", "removed") for u in split_units(f["flow"])]
+
+
+def many_functions(count, places=1):
+    # 条件が違う所の追加は、別々の単位になる
+    return [function(f"Pool::F{i}", [{**node(f"c{j}", "same", "condition"),
+                                      "children": [{**node(f"Do{i}_{j}()"), "slot": "then"}]} for j in range(places)])
+            for i in range(count)]
+
+
+def totals(text: str) -> int:
+    """題と、図にしなかったものの「N関数・Kか所」の K の合計。添え書きの残りは題の数に含まれる。"""
+    return sum(int(k) for k in re.findall(r"（[^（）]*?\d+関数・(\d+)か所）", text))
+
+
+def test_story_replaces_the_map_and_the_folded_flowcharts():
+    value = with_context([function("Player::Jump", [node("Old()", "removed"), node("New()")]), function("Other")])
+    body = render_comment(value, RUN_URL)
+    assert "### 変更マップ" in body and "🟥 変更前" in body and "### 動作差分" in body
+    assert "subgraph" not in body and "フローチャート 1件" not in body and "### 関数の詳細" not in body
+    result = stories.render(value)
+    assert result.drawn + result.written == len(value["context"]["units"])
+    assert not re.search("品質|複雑さ|共通処理", body)
+
+
+@pytest.mark.parametrize("count,places", [(1, 1), (10, 1), (3, 12), (40, 4)])
+def test_every_change_is_drawn_or_counted(count, places):
+    value = with_context(many_functions(count, places))
+    result = stories.render(value)
+    text = "\n".join(result.lines)
+    assert result.drawn + result.written == len(split_units_of(value)) == count * places
+    assert totals(text) == count * places
+    assert len(charts(text)) <= stories.MAX_CHARTS and len(text) <= stories.MAX_LENGTH
+    assert len(render_comment(value, RUN_URL)) <= MAX_LENGTH
+
+
+def test_stories_stay_within_limit_and_count_what_does_not_fit():
+    functions = [function(f"F{i}", [node(f"Call{i}_{j}_" + "x" * 180 + "()") for j in range(40)]) for i in range(30)]
+    value = with_context(functions, {"docs": ["説明" * 200] * 2, "next": "y" * 400})
+    result = stories.render(value)
+    assert result.drawn + result.written == len(value["context"]["units"])
+    assert len("\n".join(result.lines)) <= stories.MAX_LENGTH
+    assert len(render_comment(value, RUN_URL)) <= MAX_LENGTH
+    small = stories.render(value, 600)
+    assert small.drawn == 0 and small.written == 30 and "1つの関数だけで終わる変更（30関数・30か所）" in "\n".join(small.lines)
+
+
+def test_story_shares_a_new_name_across_functions_and_shows_doc_loop_and_colors():
+    functions = [function(f"Physics::{n}", [node(f"events.push_back(MakeEvent({n}))")]) for n in ("A", "B")]
+    functions.append(function("MakeEvent", match="added"))
+    value = with_context(functions, {"chain": [{"kind": "loop", "text": "bodies の1つごと", "doc": "全部見る",
+                                                "count": "bodies"}], "docs": ["衝突イベント を追加"]},
+                         {"doc": "物理の更新"})
+    value["context"]["after"]["present"] = ["MakeEvent"]
+    value["context"]["after"]["single"] = ["MakeEvent"]
+    value["context"]["after"]["functions"]["F2"] = {"doc": "出来事を作る", "callers": [], "changes": {}}
+    text = "\n".join(stories.render(value).lines)
+    assert "🟩 追加 <code>MakeEvent</code>（2関数・2か所）" in text and len(charts(text)) == 1
+    for part in ("物理の更新", "全部見る", "bodies の1つごと", "衝突イベント を追加",
+                 "出来事を作る", "classDef added"):
+        assert part in text
+    assert set(re.findall(r"fill:(#\w+)", text)) <= {"#ffffff", "#ffebe9", "#dafbe1"}
+
+
+def test_story_says_when_callers_cannot_be_told():
+    value = with_context([function("Pool::Add")], info={"callers": None})
+    assert "同じ名前の関数があり、呼び出し元を特定できていない: Pool::Add" in "\n".join(stories.render(value).lines)
+    value = with_context([function("Pool::Add")])
+    assert "特定できていない" not in "\n".join(stories.render(value).lines)
+
+
+def test_story_follows_callers_from_the_entry():
+    value = with_context([function("Leaf")])
+    step = {"kind": "if", "text": "ready のとき", "doc": None, "count": None}
+    for side in ("before", "after"):
+        value["context"][side]["functions"]["F0"]["callers"] = [{"name": "Entry", "path": "a.cpp", "chain": [step]}]
+        value["context"][side]["outer"]["Entry"] = {"doc": "入口", "callers": []}
+    text = "\n".join(stories.render(value).lines)
+    assert text.index("入口") < text.index("ready のとき") < text.index("Jump()")
+
+
+HOSTILE = ('<!-- behavioral-diff --> @team `x` ```mermaid <script>alert(1)</script> [a](https://evil.example) '
+           'www.evil.example #1 "]; click n1 "https://evil.example"')
+
+
+def test_story_escapes_hostile_strings():
+    functions = [function(HOSTILE, [node(HOSTILE)]), function("B::" + HOSTILE, [node(HOSTILE, "removed")])]
+    step = {"kind": "loop", "text": HOSTILE, "doc": HOSTILE, "count": HOSTILE}
+    value = with_context(functions, {"chain": [step], "docs": [HOSTILE], "undocumented": [HOSTILE],
+                                     "next": HOSTILE, "guard": HOSTILE}, {"doc": HOSTILE})
+    value["context"]["after"]["present"] = [HOSTILE]
+    result = stories.render(value)
+    assert result is not None
+    body = render_comment(value, RUN_URL).replace(MARKER, "").replace(f"]({RUN_URL})", "")
+    for bad in ("<!--", "<script", "@team", "](https://evil", "https://evil"):
+        assert bad not in body
+    assert "www.evil" not in re.sub(r"```mermaid.*?```", "", body, flags=re.S)  # 図の中はリンクにならない
+    for chart in charts(body):
+        assert "```" not in chart and '"]; click' not in chart
+
+
+@pytest.mark.parametrize("broken", [
+    None, "x", [], {}, {"units": "x"}, {"units": [{"function": "nope"}], "before": {}, "after": {}},
+    {"units": [{"function": "F0", "id": "U1", "kind": "edit", "before": [], "after": [[9]]}], "before": {}, "after": {}},
+    {"units": [{"function": "F0", "id": "U1", "kind": "edit", "before": [], "after": [["0"]]}], "before": {}, "after": {}},
+    {"units": [{"function": "F0", "id": "U1", "kind": "edit", "before": [], "after": [[-1]]}], "before": {}, "after": {}},
+    {"units": [{"function": "F0", "id": "U1", "kind": "added", "before": [], "after": [[0]]}],
+     "before": {}, "after": {"functions": {"F0": {"callers": [1]}}}},
+    {"units": [{"function": "F0", "id": "U1", "kind": "added", "before": [], "after": [[0]]}],
+     "before": {}, "after": {"types": {"T": {"members": 5}}}},
+    {"units": [{}] * 30_000, "before": {}, "after": {}},
+])
+def test_broken_context_gives_the_same_comment_as_without_context(broken):
+    plain = report([function("Judge"), function("Other")])
+    for i, f in enumerate(plain["functions"]):
+        f["id"] = f"F{i}"
+    value = {**plain, "context": broken}
+    assert stories.render(value) is None
+    assert render_comment(value, RUN_URL) == render_comment(plain, RUN_URL)
+
+
+def test_context_failure_is_not_an_unchecked_range():
+    failed = {"kind": "context_failed", "path": None, "message": "図の材料を作れませんでした", "detail": "x"}
+    value = report(warnings=[failed])
+    value["context"] = None
+    body = render_comment(value, RUN_URL)
+    line = "変更の流れの図は作れませんでした（x）\n\n"
+    assert line in body and body.replace(line, "") == render_comment(report(), RUN_URL)
+
+
+def test_guarded_removal_is_not_called_removed():
+    removed = node("Begin()", "removed")
+    removed["guard"] = "PROFILE"
+    value = function("Frame", [removed, node("Draw()", "same")])
+    value["changes"] = [{"kind": "call_removed", "before": {"path": "a.cpp", "line": 3, "text": "Begin()"},
+                         "after": None, "guard": "PROFILE"}]
+    value |= {"adapter": "x", "structure": {"branches": {"before": 0, "after": 0}, "state_accesses": [],
+                                            "unresolved_accesses": [], "lines": {"added": 0, "removed": 1}}}
+    body = render_comment(report([value]), RUN_URL)
+    assert "PROFILE のビルドだけに" in body
+    summary = render_summary(report([value], unchanged=0) | {"title": "t", "adapters": [],
+                                                              "summary": dict(report([value])["summary"],
+                                                                              unchanged=0, outside_changed=0)})
+    assert "PROFILE のビルドだけに: Begin()" in summary and "削除: Begin()" not in summary
+    assert "PROFILE のビルドだけに" in flowchart.chart(value["flow"])
+    story = "\n".join(stories.render(with_context([value], {"guard": "PROFILE"})).lines)
+    assert "<code>PROFILE</code> のビルドでだけ動くようになった処理" in story and "classDef removed" not in story
+
+
+def story_text(value) -> str:
+    """図の中身を、読める形にしたもの。"""
+    result = stories.render(value)
+    assert result is not None
+    return re.sub(r"#(\d+);", lambda m: chr(int(m[1])), "\n".join(result.lines))
+
+
+def real_flow(before, after):
+    def nodes(texts):
+        return [facts.Node(str(i), None, "body", i, "call", t, t, i + 1, i + 1, 0, children=[])
+                for i, t in enumerate(texts)]
+    return treediff.diff(nodes(before), nodes(after))
+
+
+@pytest.mark.parametrize("before,after,moved", [
+    (["Lock()", "Write()"], ["Write()", "Lock()"], "Lock()"),
+    (["Load()", "Use()", "Free()"], ["Free()", "Load()", "Use()"], "Free()"),
+])
+def test_story_draws_a_change_of_order(before, after, moved):
+    text = story_text(with_context([function("P::A", real_flow(before, after))]))
+    assert "順序が変わる前<br>" + moved in text and "順序が変わった後<br>" + moved in text
+    assert "書き方は同じ" not in text
+
+
+def test_story_title_says_when_only_some_changes_are_guarded():
+    value = with_context([function("P::A", [node("On()", "removed"),
+                                            node("c", "same", "condition", children=[node("Fire()")])])])
+    for unit in value["context"]["units"]:
+        if unit["before"]:
+            value["context"]["after"]["functions"]["F0"]["changes"][unit["id"]] = {"guard": "DBG"}
+    text = story_text(value)
+    assert "<code>DBG</code> のビルドだけに囲まれた処理（1か所）と、ほかの変更（1か所）（1関数・2か所）" in text
+    assert "ビルドでだけ動く" not in text
+
+
+def test_story_keeps_functions_with_the_same_name_apart():
+    value = with_context([function("P::Go", [node("One()")]), function("P::Go", [node("Two()")])])
+    for i, doc in enumerate(("整数を渡す", "文字列を渡す")):
+        value["context"]["after"]["functions"][f"F{i}"].update(
+            doc=doc, callers=[{"name": f"Caller{i}", "path": "a", "chain": []}])
+    charts_ = charts("\n".join(stories.render(value).lines))
+    assert len(charts_) == 2
+    first, second = (re.sub(r"#(\d+);", lambda m: chr(int(m[1])), c) for c in charts_)
+    assert "整数を渡す" in first and "Caller0" in first and "文字列を渡す" not in first
+    assert "文字列を渡す" in second and "Caller1" in second
+
+
+def test_story_only_drops_a_caller_with_exactly_the_same_name():
+    value = with_context([function("Player::Update")])
+    value["context"]["after"]["functions"]["F0"]["callers"] = [{"name": "Game::Update", "path": "a", "chain": []}]
+    assert "Game::Update" in story_text(value)
+
+
+def test_story_counts_unresolved_callers_and_prefers_production_code():
+    value = with_context([function("P::Leaf")], info={"callers_unresolved": 3})
+    value["context"]["after"]["functions"]["F0"]["callers"] = [
+        {"name": "TestLeaf", "path": "tests/a.cpp", "chain": [], "test": True},
+        {"name": "Entry", "path": "src/a.cpp", "chain": [], "test": False}]
+    text = story_text(value)
+    assert "ほか特定できない 3か所" in text and "ほか1か所からも呼ばれる" in text
+    assert "Entry" in text and "TestLeaf" not in text
+
+
+def test_story_calls_a_function_new_only_when_the_adapter_found_one_definition():
+    value = with_context([function("P::A", [node("n = v.size()")]), function("Pool::size", match="added")])
+    assert "は新しい関数" not in story_text(value)
+    value["context"]["after"]["single"] = ["size"]
+    assert "size は新しい関数" in story_text(value)
+
+
+def test_story_says_undocumented_only_when_told():
+    assert "説明コメントがない" not in story_text(with_context([function("P::A")]))
+    assert "説明コメントがない: P::A" in story_text(with_context([function("P::A")], info={"undocumented": True}))
+
+
+def test_story_shows_the_difference_when_both_boxes_would_read_the_same():
+    value = with_context([function("P::A", [node("Set(1)", "removed"), node("Put(2)", "removed"),
+                                            node("Set(3)"), node("Put(4)")])])
+    text = story_text(value)
+    assert "違う部分: 1" in text and "違う部分: 3" in text
+    long = "a" * 60
+    value = with_context([function("P::A", [node(long + " && x", "removed", "condition"),
+                                            node(long + " && y", "added", "condition")])])
+    text = story_text(value)
+    assert "…<br>x\"" in text and "…<br>y\"" in text
+    cut = "Foo(" + "a, " * 80 + "…"
+    value = with_context([function("P::A", [node(cut, "changed")])])
+    text = story_text(value).replace("<br>", "")
+    assert "省略された後半が異なります" in text and "書き方は同じ" not in text
+
+
+def test_story_rejects_units_that_do_not_match_the_flow():
+    value = with_context([function("P::A"), function("P::B", [node("Del()", "removed")])])
+    value["context"]["units"] = value["context"]["units"][:1]
+    assert stories.render(value) is None
+
+
+@pytest.mark.parametrize("flow_", [
+    lambda i: [node('"' + "\\" * 20000)],
+    lambda i: [node("static_cast<int>(" * 5000)],
+    lambda i: [node(f"c{j}", "same", "condition", children=[node(f"D{i}_{j}()")]) for j in range(20)],
+    lambda i: [node(f"c{j}", "same", "condition", children=[node(f"Nm{i}_{j // 2}(){j}")]) for j in range(20)],
+])
+def test_story_stays_fast_on_hostile_and_huge_input(flow_):
+    value = with_context([function(f"P::F{i}", flow_(i)) for i in range(1000)][: 1 if len(flow_(0)) == 1 else 1000])
+    started = time.monotonic()
+    result = stories.render(value)
+    assert time.monotonic() - started < 15
+    assert result.drawn + result.written == len(value["context"]["units"])
+
+
+def test_story_caps_the_kinds_of_unchanged_writing():
+    functions = [function(f"P::F{i}", [node(f"MACRO_{'X' * 40}_{i}(1)", "removed"),
+                                       node(f"MACRO_{'X' * 40}_{i}(1)")]) for i in range(1500)]
+    text = story_text(with_context(functions))
+    assert "ほか 1496種類（1496か所）" in text and len(text) < 3000
+
+
+def test_comment_that_still_does_not_fit_falls_back(monkeypatch):
+    monkeypatch.setattr(comment_md, "MAX_LENGTH", 300)
+    assert "変更が大きすぎて" in render_comment(with_context([function("P::A", [node("X" * 200 + "()")])]), RUN_URL)
+
+
+def test_long_unchanged_conditions_get_their_own_white_box():
+    condition = " && ".join(["someVeryLongFlagName"] * 4)
+    value = with_context([function("P::A", [node("Old()", "removed"), node("New()")])],
+                         {"chain": [{"kind": "if", "text": condition + " のとき", "doc": "条件の説明その一",
+                                     "count": None}]})
+    chart = charts("\n".join(stories.render(value).lines))[0]
+    boxes = dict(re.findall(r'(n\d+)\["(.*)"\]', chart))
+    colored = [n for names, css in re.findall(r"^class (\S+) (removed|added)$", chart, re.M) for n in names.split(",")]
+    assert colored and not any("someVery" in boxes[n] for n in colored)
+
+
+def test_elided_lambda_keeps_the_parentheses_closed():
+    assert short("world.Query<A>().Each([&](A& a) {…") == "world.Query().Each(…)"
