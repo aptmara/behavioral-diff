@@ -1,0 +1,12 @@
+# .github/workflows/behavioral-diff.yml に置く
+name: Behavioral Diff
+on: pull_request
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+jobs:
+  behavioral-diff:
+    uses: aptmara/behavioral-diff/.github/workflows/pr.yml@v1
