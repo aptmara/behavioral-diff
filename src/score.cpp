@@ -7,5 +7,5 @@ int Score(int strokes, int par) {
   if (strokes > par * 2) {
     return 0;
   }
-  return 10;
+  return 20;
 }
