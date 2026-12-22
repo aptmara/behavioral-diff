@@ -37,22 +37,52 @@ def render(r: dict) -> str:
     cmp_ = r["comparison"]
     functions = _with_labels(r["functions"])
     r = {**r, "functions": functions}
-    body = [
-        '<header class="top"><div class="wrap">',
-        f"<h1>{e(title)}</h1>",
-        f'<p class="shas">{_revision(cmp_, "before")}<span aria-hidden="true">→</span>{_revision(cmp_, "after")}</p>',
-        _summary(r), "</div></header>",
-        '<main class="wrap">', _warnings(r["warnings"]),
-        '<section aria-labelledby="h-diff"><h2 id="h-diff">動作差分</h2>',
-        '<p class="note">コードを読み取って見つけた差です。実行して確かめた結果ではありません。</p>',
-        _table(functions, r["summary"].get("unclassified", 0)), "</section>",
-        '<section aria-labelledby="h-map"><h2 id="h-map">コード構造の変化</h2>', _map(r),
-        '<div class="detail">', _nav(functions), '<div class="panels">',
-        *[_panel(f, r) for f in functions], "</div></div></section>", "</main>",
-    ]
+    items = groups(functions)
+    sheets = [("変わる動き", "h-diff", _diff_title(items, functions), _table(items, functions, r["summary"].get("unclassified", 0)))]
+    if functions:
+        detail = f'<div class="detail">{_nav(functions)}<div class="panels">{"".join(_panel(f, r) for f in functions)}</div></div>'
+        sheets.append(("処理の流れ", "h-flow", "変わった関数の処理を、上から順に追えます", detail))
+    if r["files"]:
+        sheets.append(("変更の場所", "h-map", _map_title(r), _map(r)))
+    if r["warnings"]:
+        paths = {w["path"] for w in r["warnings"] if w.get("path")}
+        where = f"{len(paths)}ファイルに" if paths else ""
+        sheets.append(("未確認の範囲", "h-warn", f"{where}読み取れていない変更があります", _warnings(r["warnings"])))
+    links = "".join(f'<a href="#{i}">{e(name)}</a>' for name, i, _, _ in sheets)
+    body = [f'<header class="bar"><nav aria-label="ページ内"><a href="#top">Behavioral Diff</a>{links}</nav></header>',
+            f'<main id="top"><div class="cover"><p class="shas">{_revision(cmp_, "before")}<span aria-hidden="true">→</span>'
+            f'{_revision(cmp_, "after")}</p><h1>{e(title)}</h1>{_summary(r)}</div>',
+            *[f'<section class="sheet" id="{i}" aria-labelledby="{i}-t"><span class="num" aria-hidden="true">{n:02}</span>'
+              f'<h2 id="{i}-t">{heading}</h2>{content}</section>' for n, (_, i, heading, content) in enumerate(sheets, 1)],
+            "</main>"]
     return (f'<!doctype html>\n<html lang="ja"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(title)}</title>'
             f"<style>{CSS}</style></head><body>{''.join(body)}<script>{JS}</script></body></html>\n")
+
+
+def _places(items: list) -> int:
+    return len({r.function["id"] for g in items for r in g.rows})
+
+
+def _diff_title(items: list, functions: list) -> str:
+    if not functions:
+        return "読み取れた範囲に、関数の変更はありません"
+    some = [g for g in items if g.when]
+    always = _places([g for g in items if not g.when])
+    if not some:
+        return f"条件によらず、{always}か所の動きが変わります"
+    tail = f"り、条件によらず{always}か所が変わります" if always else "ります"
+    return f"{len(some)}つの条件で、{_places(some)}か所の動きが変わ{tail}"
+
+
+def _map_title(r: dict) -> str:
+    by_id = {f["id"]: f for f in r["functions"]}
+    sizes = {f["path"]: sum(_lines(by_id[i]) for i in f["functions"] if i in by_id) for f in r["files"]}
+    top = max(sizes, key=sizes.get)
+    if len(sizes) == 1:
+        return f"変更は {code(top.rpartition('/')[2])} だけにあります"
+    most = f"、{code(top.rpartition('/')[2])} が最も多く変わっています" if sizes[top] else "あります"
+    return f"変更は{len(sizes)}ファイルに" + (f"あり{most}" if sizes[top] else most)
 
 
 def _with_labels(functions: list) -> list:
@@ -75,23 +105,26 @@ def _revision(cmp_: dict, side: str) -> str:
 
 def _summary(r: dict) -> str:
     s = r["summary"]
-    failed = s.get("units_failed", 0)
-    items = [("変更した関数", s["changed"], ""), ("新規関数", s["added"], ""), ("削除した関数", s["removed"], ""),
-             ("解析できた単位", f'{s["units_ok"]} / {s["units_total"]}', "warn" if failed else "")]
+    items = [("変更した関数", s["changed"], ""), ("新しい関数", s["added"], ""), ("削除した関数", s["removed"], "")]
     if s.get("unclassified"):
-        items.insert(3, ("分類できない変更", s["unclassified"], "warn"))
-    return '<dl class="summary">' + "".join(
-        f'<div class="{c}"><dt>{e(k)}</dt><dd>{e(v)}</dd></div>' for k, v, c in items) + "</dl>"
+        items.append(("分類できない変更", s["unclassified"], "warn"))
+    items.append(("解析できた単位", f'{s["units_ok"]}<small> / {s["units_total"]}</small>', "warn" if s.get("units_failed") else ""))
+    cells = "".join(f'<div class="{c}"><dt>{k}</dt><dd>{v}</dd></div>' for k, v, c in items)
+    return f'<dl class="summary">{cells}</dl><p class="basis">変更前と変更後のコードを読み比べた結果です。プログラムは実行していません。</p>'
 
 
 def _warnings(warnings: list) -> str:
     if not warnings:
         return ""
-    rows = "".join(
-        f'<li><b>{e(WARNING.get(w["kind"], w["kind"]))}</b> {code(w["path"]) if w.get("path") else ""} '
-        f'{e(w.get("message"))}{_warning_detail(w)}</li>' for w in warnings)
-    return (f'<details class="warnings"{" open" if len(warnings) <= 6 else ""}>'
-            f"<summary>未確認の範囲 {len(warnings)}件</summary><ul>{rows}</ul></details>")
+    kinds: dict = {}
+    for w in warnings:
+        kinds.setdefault((w["kind"], w.get("message")), []).append(w)
+    out = []
+    for (kind, message), same in kinds.items():
+        rows = "".join(f'<li>{code(w["path"]) if w.get("path") else ""}{_warning_detail(w)}</li>' for w in same
+                       if w.get("path") or w.get("detail"))
+        out.append(f'<div class="warn-card"><b>{e(WARNING.get(kind, kind))}</b><p>{e(message)}</p><ul>{rows}</ul></div>')
+    return f'<div class="warnings">{"".join(out)}</div>'
 
 
 def _warning_detail(w: dict) -> str:
@@ -100,15 +133,12 @@ def _warning_detail(w: dict) -> str:
 
 # ---------------------------------------------------------------- 動作差分の表
 
-def _table(functions: list, unclassified: int = 0) -> str:
+def _table(items: list, functions: list, unclassified: int = 0) -> str:
     if not functions:
         if unclassified:
-            return f'<p class="empty">分類できない変更のある関数が{unclassified}件あります。差の内容は表示できません。</p>'
-        return '<p class="empty">解析できた範囲に、関数の変更はありません。</p>'
-    items = groups(functions)
-    guessed = any(row.raw for g in items for row in g.rows) or any(g.causes or g.values for g in items)
-    note = '<p class="note">条件ときっかけは、このPRで変わった代入や引数を、同じ名前でたどってまとめた推定です。</p>' if guessed else ""
-    return note + "".join(map(_group, items))
+            return f'<p>分類できない変更のある関数が{unclassified}件あります。差の内容は表示できません。</p>'
+        return ""
+    return "".join(map(_group, items))
 
 
 def _say(text: str) -> str:
@@ -121,26 +151,31 @@ def _link(f: dict) -> str:
 
 
 def _group(g) -> str:
-    causes = "".join(f'<li>{_link(r.function)} で {_say(when_text(r.when))}、{"、".join(map(code, passed(r)))} を渡すようになった</li>' for r in g.causes)
-    if causes:
-        causes = f'<div class="cause"><b>きっかけ</b><ul>{causes}</ul></div>'
-    rows = ""
+    """全体図（きっかけ → 条件 → 変わる場所）と、場所ごとの変更前・変更後。"""
     order = list(dict.fromkeys(r.function["id"] for r in g.rows))
-    for same in ([r for r in g.rows if r.function["id"] == key] for key in order):
+    places = [[r for r in g.rows if r.function["id"] == key] for key in order]
+    title = _say(when_text(g.when)) if g.when else "条件によらず"
+    figure = ""
+    if g.when:
+        causes = "".join(f'<li>{_link(r.function)}<small>{_say(when_text(r.when))}</small></li>' for r in g.causes)
+        causes = f'<div><span class="cap">きっかけ（推定）</span><ul>{causes}</ul></div>' if causes else ""
+        ends = "".join(f'<li><i>{n}</i>{_breakable(_cell_name(p[0].function))}</li>' for n, p in enumerate(places, 1))
+        figure = (f'<div class="io{"" if causes else " two"}">{causes}<div class="hub"><span class="cap">条件</span>'
+                  f'<b>{title}</b></div><div><span class="cap">動きが変わる場所</span><ol>{ends}</ol></div></div>')
+    cards = ""
+    for n, same in enumerate(places, 1):
         f = same[0].function
         raw = "、".join(dict.fromkeys(_say(r.raw) for r in same if r.raw))
-        raw = f'<div class="sub">コードでは {raw}</div>' if raw else ""
-        first = f'<th scope="rowgroup" rowspan="{len(same)}" title="{e(_place(f))}">{_link(f)}{_badge(f)}{raw}</th>'
-        for i, r in enumerate(same):
-            rows += (f'<tr>{first if not i else ""}<td class="was">{_acts(r.before)}</td>'
-                     f'<td class="now">{_acts(r.after)}</td></tr>')
-    values = "".join(f'<li>{code(r.node["after"]["text"])} <span class="sub">{_link(r.function)}</span></li>'
-                     for r in reversed(g.values))
+        raw = f'<small>コードでの条件：{raw}</small>' if raw else ""
+        rows = "".join(f'<div class="was">{_acts(r.before)}</div><div class="now">{_acts(r.after)}</div>' for r in same)
+        cards += (f'<li><div class="place"><i>{n}</i><div>{_link(f)}{_badge(f)}{raw}</div></div>'
+                  f'<div class="pairs"><span class="cap">変更前</span><span class="cap">変更後</span>{rows}</div></li>')
+    values = "".join(f'<li>{code(r.node["after"]["text"])}<small>{_link(r.function)}</small></li>' for r in reversed(g.values))
     if values:
-        values = f"<details><summary>条件の値が決まるところ（{len(g.values)}件）</summary><ul>{values}</ul></details>"
-    title = _say(when_text(g.when)) if g.when else "条件によらず変わる動き"
-    return (f'<section class="story"><h3>{title}</h3>{causes}<div class="scroll"><table class="diffs"><thead><tr><th>どこで</th>'
-            f"<th>変更前</th><th>変更後</th></tr></thead><tbody>{rows}</tbody></table></div>{values}</section>")
+        values = (f'<details><summary>この条件の値が決まるまで（{len(g.values)}か所）</summary><ul class="values">{values}</ul>'
+                  f"<p>同じ名前の代入と引数をたどって、つながりを推定しています。</p></details>")
+    heading = "" if g.when else "<h3>条件によらず変わる場所</h3>"
+    return f'<div class="story">{heading}{figure}<ol class="places">{cards}</ol>{values}</div>'
 
 
 def _acts(items: list) -> str:
@@ -211,7 +246,7 @@ def _map(r: dict) -> str:
                    f'<span>{e(name)}</span>{rest}</div><div class="cells">{"".join(inner)}</div></div>')
     legend = ('<ul class="legend"><li>面積：変更行数（少ないものは最小サイズ）</li><li><i class="mod"></i>変更した関数</li>'
               '<li><i class="new"></i>新規関数</li><li><i class="gone"></i>削除した関数</li><li><i class="none"></i>変更なし・関数外など</li></ul>')
-    return f'<h3>変更マップ</h3>{legend}<div class="mapbox"><div class="map">{"".join(out)}</div></div>'
+    return f'{legend}<div class="mapbox"><div class="map">{"".join(out)}</div></div>'
 
 
 def _cell_name(f: dict) -> str:
@@ -269,7 +304,7 @@ def _squarify(values: list, x: float, y: float, w: float, h: float) -> list:
 def _nav(functions: list) -> str:
     items = "".join(f'<li><a href="#{e(f["id"])}" data-fn="{e(f["id"])}"><span>{_breakable(f["label"])}</span>'
                     f'<small>{_plusminus(f)}</small></a></li>' for f in functions)
-    return f'<nav aria-label="変更した関数"><h3>関数の詳細</h3><ol>{items}</ol></nav>'
+    return f'<nav class="fnav" aria-label="変更した関数"><ol>{items}</ol></nav>'
 
 
 def _panel(f: dict, r: dict) -> str:
@@ -298,14 +333,13 @@ def _panel(f: dict, r: dict) -> str:
         signature = '<p class="sig">引数や戻り値の型が変わっています。</p>'
     flow = (_flow(f) if f["flow"] else '<p class="empty">処理の中身に差はありません。</p>') \
         if "paths" in caps else '<p class="empty">処理の流れは現在は未対応です。</p>'
+    side = _candidates(f, caps) + _accesses(f, caps, labels)
     return (f'<article class="panel" id="{e(f["id"])}" tabindex="-1"><h3>{_breakable(f["label"])}{_badge(f)}</h3>'
-            f'<p class="sub">{e(f["display"])}<br>{_ranges(f)}</p>{signature}'
-            f'<ul class="chips">{"".join(f"<li>{e(c)}</li>" for c in chips)}</ul>'
-            f'{_candidates(f, caps)}'
-            f'<h4>処理の流れ</h4><ul class="legend flowkey"><li><i class="added"></i>追加</li><li><i class="removed"></i>削除</li>'
-            f'<li><i class="changed"></i>変更</li><li><i class="same"></i>既存の処理（変更なし）</li></ul>'
-            f'{flow}'
-            f"{_accesses(f, caps, labels)}</article>")
+            f'<ul class="chips">{"".join(f"<li>{e(c)}</li>" for c in chips)}</ul>{signature}'
+            f'<div class="flowrow"><div class="diagram">{flow}'
+            f'<ul class="legend"><li><i class="added"></i>追加</li><li><i class="removed"></i>削除</li>'
+            f'<li><i class="changed"></i>変更</li><li><i class="same"></i>変更なし</li></ul></div>'
+            f'<div class="side">{side}<h4>コードの場所</h4><p class="sub">{_ranges(f)}</p></div></div></article>')
 
 
 def _ranges(f: dict) -> str:
@@ -379,43 +413,51 @@ def _accesses(f: dict, caps: list, labels: dict) -> str:
 
 
 CSS = """
-:root{--bg:#f6f7f8;--card:#fff;--ink:#1d2329;--mute:#59636e;--line:#d5dbe1;--soft:#eceff2;--link:#0b5cad;
---add:#dcf3e2;--addl:#2c8a4b;--addt:#14572b;--del:#fbe3e1;--dell:#c24a40;--delt:#8a231b;--chg:#fdf0cf;--chgl:#b98308;--chgt:#6b4a00;
---new:#dbeafa;--newl:#3a7fc4;--newt:#0f457d;--mono:"Cascadia Code",Consolas,"BIZ UDGothic",monospace}
-@media (prefers-color-scheme:dark){:root{--bg:#15191d;--card:#1d2328;--ink:#e6eaee;--mute:#a0abb6;--line:#38424b;--soft:#283038;--link:#7db8f2;
---add:#17382a;--addl:#4aa870;--addt:#a9e3bf;--del:#45211f;--dell:#d8695f;--delt:#f6b9b3;--chg:#3f3212;--chgl:#cf9d2c;--chgt:#f3d58c;
---new:#1a3450;--newl:#5b9ad8;--newt:#b5d6f7}}
+:root{--bg:#eef2fb;--line:#dde4f6;--ink:#25304b;--mute:#5d6886;--card:#fff;--soft:#f4f7fd;--link:#1f6fb8;--main:#2f8fe0;--main-ink:#fff;--hub:#1f6fb8;--main-mid:#9fd0f5;--main-pale:#dcefff;
+--mark:#ffe066;--mark-pale:#fff6c9;--add:#dcf3e2;--addl:#2c8a4b;--addt:#14572b;--del:#fbe3e1;--dell:#c24a40;--delt:#8a231b;--chg:#fff0c7;--chgl:#b98308;--chgt:#6b4a00;
+--new:#dcefff;--newl:#2f8fe0;--newt:#174f84;--shade:rgba(37,48,75,.07);--sans:"Zen Kaku Gothic New","BIZ UDPGothic","Yu Gothic UI","Hiragino Sans",sans-serif;--mono:"Cascadia Code",Consolas,"BIZ UDGothic",monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#121722;--line:#323c54;--ink:#e7ecf8;--mute:#a3afca;--card:#1b2231;--soft:#242d40;--link:#8cc6f7;--main:#58a9ec;--hub:#1f5f9c;--main-mid:#3b6f9f;--main-pale:#1d3b58;
+--mark:#d9b93a;--mark-pale:#3b3518;--add:#17382a;--addl:#4aa870;--addt:#a9e3bf;--del:#45211f;--dell:#d8695f;--delt:#f6b9b3;--chg:#3f3212;--chgl:#cf9d2c;--chgt:#f3d58c;--new:#1d3b58;--newl:#58a9ec;--newt:#b5d6f7;--shade:transparent}}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 "Yu Gothic UI","Hiragino Sans","Noto Sans JP",sans-serif}
-.wrap{max-width:1280px;margin:0 auto;padding:0 24px}a{color:var(--link)}code,del,ins,.chart .code{font-variant-ligatures:none}code,del,ins{font-family:var(--mono);font-size:.875em;overflow-wrap:anywhere}
-.top{background:var(--card);border-bottom:1px solid var(--line);padding:24px 0 20px}
-h1{font-size:24px;line-height:1.4;margin:0 0 4px;font-weight:650}h2{font-size:20px;margin:36px 0 4px}h3{font-size:16px;margin:20px 0 8px}h4{font-size:14px;margin:24px 0 8px}
-h4 small{font-weight:400;color:var(--mute);margin-left:8px}.sub,.note,.shas,.empty{color:var(--mute);font-size:13px}.note{margin:0 0 12px}
-.shas{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0 0 16px}
-.summary{display:flex;flex-wrap:wrap;gap:8px 36px;margin:0}.summary dt{font-size:13px;color:var(--mute)}.summary dd{margin:0;font-size:22px;font-weight:650;line-height:1.3;font-variant-numeric:tabular-nums}
-.summary .warn dd{color:var(--chgt)}
-.warnings{margin:20px 0 0;background:var(--chg);border:1px solid var(--chgl);border-radius:6px;padding:10px 16px}.warnings summary{font-weight:650;cursor:pointer}.warnings ul{margin:8px 0 4px;padding-left:20px}
-.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}thead th{font-size:13px;color:var(--mute);font-weight:500}
-.story{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px 20px;margin:0 0 16px}.story h3{margin:0 0 8px;font-size:17px;line-height:1.6;overflow-wrap:anywhere}.story h3 code{background:var(--soft);padding:2px 6px;border-radius:4px}
-.cause{font-size:14px;margin:0 0 12px}.cause ul,.story details ul{margin:4px 0;padding-left:20px}.cause li{margin:4px 0}
-.diffs{min-width:460px;table-layout:fixed}.diffs th,.diffs td{overflow-wrap:anywhere}.diffs tr:last-child td{border-bottom:0}.diffs a{font-weight:600}.diffs th{font-weight:400}.diffs thead th:first-child{width:36%}.diffs .was{color:var(--mute)}.diffs .now{background:var(--soft)}
-.plain{list-style:none;margin:0;padding:0}.plain li+li{margin-top:6px}
+body{margin:0;background:var(--bg);color:var(--ink);font:500 16px/1.7 var(--sans)}
+a{color:var(--link)}code,del,ins,.chart .code{font-variant-ligatures:none}code,del,ins{font-family:var(--mono);font-size:.9em;overflow-wrap:anywhere}small{font-size:13px;color:var(--mute);font-weight:500}
+.bar{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line)}.bar nav{max-width:1200px;margin:0 auto;display:flex;flex-wrap:wrap;gap:2px 6px;padding:8px 24px;font-weight:700;font-size:15px}
+.bar a{text-decoration:none;color:var(--mute);padding:5px 12px;border-radius:999px}.bar a:first-child{color:var(--ink);margin-right:auto;padding-left:0}.bar a:hover{color:var(--link)}
+main{max-width:1200px;margin:0 auto;padding:36px 24px 60px}
+.cover{margin:0 0 92px}.cover h1{font-size:36px;line-height:1.4;margin:4px 0 24px;overflow-wrap:anywhere;text-wrap:balance}.shas{display:flex;flex-wrap:wrap;gap:4px 12px;margin:0;color:var(--mute);font-size:14px}
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin:0}.summary div{background:var(--card);border-radius:18px;padding:14px 20px}.summary dt{font-size:14px;color:var(--mute);font-weight:700}.summary dd{margin:0;font-size:32px;font-weight:700;line-height:1.3}.summary dd small{font-size:18px}
+.summary .warn{background:var(--mark-pale)}.basis{margin:14px 0 0;color:var(--mute);font-size:15px}
+.sheet{position:relative;background:var(--card);border-radius:0 26px 26px 26px;padding:28px 36px 36px;margin:0 0 92px;scroll-margin-top:112px;box-shadow:0 10px 34px var(--shade)}
+.num{position:absolute;left:0;top:-45px;height:46px;min-width:98px;background:var(--card);border-radius:20px 20px 0 0;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:700;color:var(--main)}
+.sheet h2{font-size:26px;line-height:1.5;margin:0 0 26px;padding-bottom:16px;border-bottom:2px solid var(--ink);overflow-wrap:anywhere;text-wrap:balance}h3{font-size:19px;margin:0 0 12px;overflow-wrap:anywhere}h4{font-size:16px;margin:24px 0 8px}h4 small{margin-left:8px}
+.sub,.empty{color:var(--mute);font-size:14px;overflow-wrap:anywhere}.cap{display:block;font-size:13px;font-weight:700;color:var(--mute)}
+.story+.story{margin-top:48px}
+.io{display:grid;grid-template-columns:1fr 1fr 1fr;gap:42px;align-items:stretch;margin:0 0 28px}.io.two{grid-template-columns:1fr 1fr}.io>div{position:relative;min-width:0;border:2px solid var(--main-mid);border-radius:18px;padding:14px 18px;display:flex;flex-direction:column;justify-content:center}
+.io .hub{background:var(--hub);border-color:var(--hub);color:#fff}.io .hub .cap{color:#dcefff}.io .hub b{font-size:18px;line-height:1.6;overflow-wrap:anywhere}
+.io>div+div::before{content:"→";position:absolute;left:-36px;top:calc(50% - 20px);color:var(--main);font-size:26px;line-height:40px;font-weight:700}
+.io ul,.io ol{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:10px}.io li{font-weight:700;line-height:1.5;overflow-wrap:anywhere}.io ul small{display:block}.io ol li{display:grid;grid-template-columns:30px 1fr;align-items:start}
+.io i,.place i{font-style:normal;width:24px;height:24px;border-radius:50%;background:var(--main-pale);color:var(--link);font-size:14px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
+.places{list-style:none;margin:0;padding:0;display:grid;gap:16px}.places>li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.2fr);gap:12px 24px;background:var(--soft);border-radius:18px;padding:16px 20px}
+.place{display:grid;grid-template-columns:34px 1fr;align-items:start}.place a{font-weight:700;overflow-wrap:anywhere}.place small{display:block;margin-top:2px}
+.pairs{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px}.was,.now{border-radius:12px;padding:10px 14px;background:var(--card);min-width:0;font-size:15px}.was{color:var(--mute)}.now{background:var(--main-pale);font-weight:700}.now code{font-weight:600}
+.plain{list-style:none;margin:0;padding:0}.plain li+li{margin-top:4px}
+.values{margin:8px 0;padding-left:20px}.values small{margin-left:10px}.story details p{font-size:14px;color:var(--mute);margin:4px 0}
+.warnings{display:grid;gap:16px}.warn-card{background:var(--mark-pale);border-radius:18px;padding:16px 20px}.warn-card b{font-size:17px}.warn-card p{margin:2px 0 6px}.warn-card ul{margin:0;padding-left:20px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:8px 12px;border-bottom:1px solid var(--line)}thead th{font-size:13px;color:var(--mute)}
 del{color:var(--delt);background:var(--del);text-decoration:none;padding:1px 4px;border-radius:3px}ins{color:var(--addt);background:var(--add);text-decoration:none;padding:1px 4px;border-radius:3px}
-mark{background:none;color:inherit;font-weight:700;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}del mark{text-decoration:line-through;text-decoration-thickness:2px}
-.tag,.badge{display:inline-block;font-size:12px;line-height:1.5;padding:0 6px;border-radius:3px;white-space:nowrap}.badge{background:var(--soft);color:var(--mute);font-weight:400}
-.tag.added{background:var(--addl);color:#fff}.tag.removed{background:var(--dell);color:#fff}.tag.changed{background:var(--chgl);color:#1d1500}.tag.moved{background:var(--soft);color:var(--mute)}
-@media (prefers-color-scheme:dark){.tag.added,.tag.removed{color:#10161a}}
-.legend{list-style:none;display:flex;flex-wrap:wrap;gap:4px 18px;margin:0 0 10px;padding:0;font-size:13px;color:var(--mute)}.legend i{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:6px;vertical-align:-1px;border:1px solid}
-i.mod,i.changed{background:var(--chg);border-color:var(--chgl)}i.new{background:var(--new);border-color:var(--newl)}i.gone,i.removed{background:var(--del);border-color:var(--dell)}i.added{background:var(--add);border-color:var(--addl)}i.none,i.same{background:var(--soft);border-color:var(--line)}
-.map{position:relative;height:380px;margin:0 -2px}.file{position:absolute;padding:2px}.pair{min-width:0;overflow-wrap:anywhere}.fname{height:22px;padding-right:8px;font-size:12px;color:var(--mute);display:flex;gap:8px;justify-content:space-between;white-space:nowrap;overflow:hidden}.fname span:first-child{overflow:hidden;text-overflow:ellipsis}
-.cells{position:relative;height:calc(100% - 22px)}.cell{position:absolute;border:2px solid var(--bg);border-radius:6px;padding:6px 9px;overflow:hidden;font-size:12px;line-height:1.45;text-decoration:none;display:block}
-.cell b{display:block;font-size:13px;overflow-wrap:anywhere}.cell span{display:block}.cell .mark{font-weight:650}
+.badge{display:inline-block;font-size:12px;line-height:1.6;padding:0 8px;border-radius:999px;background:var(--main-pale);color:var(--link);font-weight:700;white-space:nowrap}
+.legend{list-style:none;display:flex;flex-wrap:wrap;gap:4px 18px;margin:0 0 12px;padding:0;font-size:14px;color:var(--mute);font-weight:700}.legend i{display:inline-block;width:14px;height:14px;border-radius:4px;margin-right:6px;vertical-align:-2px;border:2px solid}.diagram .legend{margin:14px 0 0;justify-content:center}
+i.mod,i.changed{background:var(--chg);border-color:var(--chgl)}i.new{background:var(--new);border-color:var(--newl)}i.gone,i.removed{background:var(--del);border-color:var(--dell)}i.added{background:var(--add);border-color:var(--addl)}i.none,i.same{background:var(--soft);border-color:var(--mute)}
+.map{position:relative;height:400px}.file{position:absolute;padding:3px}.fname{height:22px;padding:0 8px 0 2px;font-size:13px;color:var(--mute);display:flex;gap:8px;justify-content:space-between;white-space:nowrap;overflow:hidden}.fname span:first-child{overflow:hidden;text-overflow:ellipsis}
+.cells{position:relative;height:calc(100% - 22px)}.cell{position:absolute;border:2px solid var(--card);border-radius:14px;padding:8px 11px;overflow:hidden;font-size:13px;line-height:1.45;text-decoration:none;display:block}
+.cell b{display:block;font-size:15px;overflow-wrap:anywhere}.cell span{display:block}.cell .mark{font-weight:700}
 .cell.mod{background:var(--chg);color:var(--chgt)}.cell.new{background:var(--new);color:var(--newt)}.cell.gone{background:var(--del);color:var(--delt)}.cell.none{background:var(--soft);color:var(--mute)}
-a.cell:hover{outline:2px solid var(--ink);outline-offset:-3px}.cell.on{outline:3px solid var(--ink);outline-offset:-4px}a:focus-visible,.panel:focus-visible,summary:focus-visible{outline:3px solid var(--link);outline-offset:2px}
-.detail{display:grid;grid-template-columns:250px minmax(0,1fr);gap:24px;margin:20px 0 64px}nav h3{margin-top:0}nav ol{list-style:none;margin:0;padding:0}.js nav{position:sticky;top:12px;align-self:start;max-height:calc(100vh - 24px);overflow:auto}
-nav a{display:block;padding:7px 10px;border-radius:5px;color:inherit;text-decoration:none;font-size:13px;line-height:1.45;overflow-wrap:anywhere}nav small{display:block;color:var(--mute)}nav a:hover{background:var(--soft)}nav a.on{background:var(--ink);color:var(--bg)}nav a.on small{color:inherit}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:20px 24px 24px;margin-bottom:24px;scroll-margin-top:12px}.panel:focus{outline:none}.panel h3{margin:0;font-size:18px;overflow-wrap:anywhere}.panel>.sub{margin:4px 0 12px;overflow-wrap:anywhere}.js .panel:not(.on){display:none}
-.sig{line-height:2}.chips{list-style:none;display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0}.chips li{background:var(--soft);border-radius:4px;padding:3px 10px;font-size:13px;font-variant-numeric:tabular-nums}
+a.cell:hover{outline:2px solid var(--ink);outline-offset:-3px}.cell.on{outline:3px solid var(--ink);outline-offset:-4px}a:focus-visible,summary:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+.detail{display:grid;grid-template-columns:240px minmax(0,1fr);gap:28px}.panels{min-width:0}.fnav ol{list-style:none;margin:0;padding:0;display:grid;gap:4px}.js .fnav{position:sticky;top:70px;align-self:start;max-height:calc(100vh - 90px);overflow:auto}
+.fnav a{display:block;padding:8px 12px;border-radius:12px;color:inherit;text-decoration:none;font-size:14px;line-height:1.45;overflow-wrap:anywhere}.fnav small{display:block}.fnav a:hover{background:var(--soft)}.fnav a.on{background:var(--main-pale);color:var(--link);font-weight:700}
+.panel{scroll-margin-top:76px;margin-bottom:32px}.panel:focus{outline:none}.panel h3{font-size:21px;margin:0 0 8px}.js .panel:not(.on){display:none}
+.flowrow{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:28px;margin-top:16px}.diagram{background:var(--soft);border-radius:20px;padding:18px;min-width:0}.side>h4:first-child{margin-top:0}
+.sig{line-height:2;margin:10px 0}.chips{list-style:none;display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0}.chips li{background:var(--soft);border-radius:999px;padding:3px 14px;font-size:14px;font-weight:700}
 .cands{margin:0;padding-left:20px}
 .views{display:flex;flex-wrap:wrap}.views>input{position:absolute;opacity:0;pointer-events:none}.views>label{order:0;border:1px solid var(--line);padding:4px 12px;font-size:13px;cursor:pointer;margin-right:-1px}
 .views>label:first-of-type{border-radius:5px 0 0 5px}.views>label:last-of-type{border-radius:0 5px 5px 0}.views>input:checked+label{background:var(--ink);color:var(--bg);border-color:var(--ink)}.views>input:focus-visible+label{outline:3px solid var(--link);outline-offset:2px}
@@ -429,14 +471,18 @@ nav a{display:block;padding:7px 10px;border-radius:5px;color:inherit;text-decora
 .chart .edge{fill:none;stroke:var(--mute);stroke-width:1.5}.chart .tip{fill:var(--mute)}.chart .edge.added{stroke:var(--addl);stroke-width:2}.chart .tip.added{fill:var(--addl)}.chart .edge.removed{stroke:var(--dell);stroke-width:2;stroke-dasharray:6 4}.chart .tip.removed{fill:var(--dell)}.chart .edge.aside{stroke-dasharray:2 4}
 .access{width:auto;min-width:min(100%,520px)}.access th,.access td{padding:6px 16px 6px 0}.access tbody th{font:13px var(--mono);overflow-wrap:anywhere}.acc{display:inline-block;margin-right:6px;padding:0 7px;border-radius:3px;background:var(--soft);font-size:13px}.acc.added{background:var(--add);color:var(--addt);font-weight:650}.acc.removed{background:var(--del);color:var(--delt);font-weight:650}
 details{margin:10px 0}summary{cursor:pointer}
-@media (max-width:760px){.wrap{padding:0 14px}.detail{grid-template-columns:minmax(0,1fr)}.js nav{position:static;max-height:none}.panel{padding:16px 14px}.mapbox{overflow-x:auto}.map{min-width:820px}}
+@media (max-width:1040px){.flowrow{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:820px){.detail,.places>li{grid-template-columns:minmax(0,1fr)}.js .fnav{position:static;max-height:none}.fnav ol{grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}.io,.io.two{grid-template-columns:minmax(0,1fr);gap:40px}.io>div+div::before{content:"↓";left:calc(50% - 13px);top:-40px}
+.bar{position:static}main{padding:24px 14px 40px}.sheet{padding:22px 18px 26px;scroll-margin-top:60px}.sheet h2{font-size:22px}.cover h1{font-size:28px}.mapbox{overflow-x:auto}.map{min-width:820px}.diagram{padding:12px}.bar nav{padding:8px 14px}}
+@media (max-width:480px){.summary{grid-template-columns:1fr 1fr}.was,.now{padding:9px 10px}.places>li{padding:14px}}
+.cover h1,.sheet h2{word-break:auto-phrase}
 @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 """
 
 JS = """
 (function(){var panels=[].slice.call(document.querySelectorAll('.panel'));if(!panels.length)return;
 document.documentElement.classList.add('js');
-function show(id,move){var hit=panels.some(function(p){return p.id===id});if(!hit)id=panels[0].id;
+function show(id,move){var hit=panels.some(function(p){return p.id===id});if(!hit){if(document.querySelector('.panel.on'))return;id=panels[0].id}
 panels.forEach(function(p){p.classList.toggle('on',p.id===id)});
 [].forEach.call(document.querySelectorAll('[data-fn]'),function(a){var on=a.getAttribute('data-fn')===id;a.classList.toggle('on',on);if(on)a.setAttribute('aria-current','true');else a.removeAttribute('aria-current')});
 if(move&&hit){var p=document.getElementById(id);p.scrollIntoView();p.focus({preventScroll:true})}}

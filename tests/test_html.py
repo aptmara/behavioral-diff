@@ -139,3 +139,16 @@ def test_operators_are_not_split_across_lines():
         lines = ["".join(t for t, _ in line) for line in flowchart._wrap([(text, "")], width)]
         assert "".join(lines).replace(" ", "") == text.replace(" ", "")
         assert not any(line.strip().endswith((" &", " >")) or line.strip() in "&>" for line in lines)
+
+
+def test_page_puts_the_condition_before_the_places():
+    before, after = [call("A()"), call("B()")], [when("ready", call("A()", slot="then")), call("B()")]
+    roots = [facts._nodes(flatten(tree), "t")[0] for tree in (before, after)]
+    f = {"id": "F001", "short_name": "N::F", "label": "N::F", "display": "N::F(<T>)", "match": "same_signature",
+         "changes": [], "flow": treediff.diff(*roots), "before": {"path": "a.cpp", "start": 1}, "after": {"path": "a.cpp", "start": 1}}
+    from behavioral_diff.report import html
+    from behavioral_diff.report.behavior import groups
+    items = groups([f])
+    assert html._diff_title(items, [f]) == "1つの条件で、1か所の動きが変わります"
+    page = html._table(items, [f])
+    assert page.index("ready") < page.index("動きが変わる場所") < page.index("変更前") < page.index("実行しない")
