@@ -1,0 +1,558 @@
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from behavioral_diff.adapters.cpp_clang import extract, project
+
+REPO = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).parent / "fixtures" / "cpp"
+
+
+def make_root(root, edit=None, sources=("player.cpp",)):
+    shutil.copytree(FIXTURES, root / "src")
+    if edit:
+        for path in sorted((root / "src").iterdir()):
+            path.write_text(edit(path.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
+    entries = [{"directory": str(root), "file": str(root / "src" / name),
+                "arguments": ["clang-cl", "/std:c++20", "/EHsc", "/c", str(root / "src" / name)]}
+               for name in sources]
+    database = root / "compile_commands.json"
+    database.write_text(json.dumps(entries), encoding="utf-8")
+    settings = root / "settings.json"
+    settings.write_text(json.dumps({"compile_commands": str(database)}), encoding="utf-8")
+    return settings
+
+
+def facts(root, edit=None):
+    proj = project.Project.load(str(root), str(make_root(root, edit)))
+    result = extract.run(proj, {"units": ["U1"], "files": ["src/player.cpp", "src/player.h"]}, 1)
+    assert result["units"][0]["status"] == "ok", result["units"][0]["diagnostics"]
+    return result
+
+
+@pytest.fixture(scope="module")
+def base(tmp_path_factory):
+    return facts(tmp_path_factory.mktemp("base"))
+
+
+def function(result, name):
+    return next(f for f in result["functions"] if f["name"] == name)
+
+
+def node(f, text):
+    return next(n for n in f["nodes"] if n["text"] == text)
+
+
+def children(f, parent):
+    return [(n["slot"], n["kind"], n["text"]) for n in f["nodes"] if n["parent"] == parent["id"]]
+
+
+def shapes(result):
+    return {f["key"]: [(n["kind"], n["slot"], n["shape"]) for n in f["nodes"]] for f in result["functions"]}
+
+
+def outside(result):
+    return {f["path"]: f["outside_shape"] for f in result["files"]}
+
+
+def reformat(text):
+    lines = []
+    for line in text.split("\n"):
+        if line.startswith("#"):
+            lines.append(line)
+            continue
+        # The spacing inside MY_ASSERT arguments changes as well.
+        line = line.replace("MY_ASSERT(stamina >= 0)", "MY_ASSERT( stamina>=0 )")
+        line = line.replace(" + ", "  /* c */  +\n      ").replace("if (", "if  (  ")
+        lines += ["// moved", "", "  " + line]
+    return "// header comment\n\n\n" + "\n".join(lines)
+
+
+def test_formatting_and_line_moves_change_nothing(base, tmp_path):
+    moved = facts(tmp_path / "another_root", reformat)
+    assert shapes(moved) == shapes(base)
+    assert outside(moved) == outside(base)
+    assert [f["signature_shape"] for f in moved["functions"]] == [f["signature_shape"] for f in base["functions"]]
+    assert function(moved, "CanJump")["range"] != function(base, "CanJump")["range"]
+
+
+def test_operator_and_literal_changes_are_visible(base, tmp_path):
+    changed = facts(tmp_path, lambda t: t.replace("stamina >= 10", "stamina > 10").replace("+ 100;", "+ 101;")
+                    .replace("total += step", "total -= step").replace("++total", "total++"))
+    before, after = shapes(base), shapes(changed)
+    assert before.keys() == after.keys()
+    differing = {(k, i) for k in before for i, (a, b) in enumerate(zip(before[k], after[k])) if a != b}
+    texts = set()
+    for f in changed["functions"]:
+        texts |= {f["nodes"][i]["text"] for k, i in differing if k == f["key"]}
+    assert texts == {"return stamina > 10 && 100 > stamina", "return Twice(v) + 101", "total -= step", "total++"}
+    assert outside(changed) == outside(base)
+
+
+def test_outside_shape_sees_declarations(base, tmp_path):
+    changed = facts(tmp_path, lambda t: t.replace("int m_values[4];", "int m_values[8];"))
+    assert outside(changed)["src/player.h"] != outside(base)["src/player.h"]
+    assert outside(changed)["src/player.cpp"] == outside(base)["src/player.cpp"]
+
+
+def test_keys_and_display(base):
+    assert function(base, "CanJump")["display"] == "game::Player::CanJump(int, bool) const"
+    assert function(base, "Twice")["display"] == "Twice(int)"
+    assert function(base, "Twice")["key"].endswith("|src/player.cpp")
+    assert function(base, "Plain")["key"].endswith("|src/player.cpp")
+    assert function(base, "Inline")["range"]["path"] == "src/player.h"
+    assert {f["name"] for f in base["functions"]} == {
+        "Twice", "Plain", "Player", "CanJump", "Update", "Kind", "Touch", "Inline", "Check"}
+
+
+def test_location_macros_are_replaced_but_literals_are_not(tmp_path, base):
+    moved = facts(tmp_path, lambda t: t.replace("  constexpr int kLimit", "\n\n  constexpr int kLimit"))
+    assert shapes(moved) == shapes(base)
+
+
+def test_comparisons(base):
+    f = function(base, "CanJump")
+    assert children(f, {"id": None})[0] == ("body", "call", "MY_ASSERT(stamina >= 0)")
+    condition = node(f, "!grounded")
+    assert condition["booleans"] == ["grounded"]
+    assert children(f, condition) == [("then", "exit", "return false")]
+    g = function(base, "Update")
+    elif_node = node(g, "flags < 3 || this->m_stamina == -1")
+    assert elif_node["branches"] == 2
+    assert elif_node["comparisons"] == [
+        {"operand": "flags", "op": "<", "constant": "3", "min": "0", "max": "4294967295", "certain": True},
+        {"operand": "this->m_stamina", "op": "==", "constant": "-1", "min": "-2147483648",
+         "max": "2147483647", "certain": True}]
+    plain = node(function(base, "Plain"), "v > kLimit")
+    assert plain["comparisons"][0]["constant"] == "5"
+
+
+def test_statement_tree(base):
+    f = function(base, "Update")
+    first = node(f, "refs.startAtMenu")
+    assert first["booleans"] == ["refs.startAtMenu"]
+    assert children(f, first) == [("then", "assign", "total = 1"),
+                                  ("else", "condition", "flags < 3 || this->m_stamina == -1")]
+    assert node(f, "int step = 1")["kind"] == "declare"
+    lam = node(f, "auto add = [&](int q) {…}")
+    assert children(f, lam) == [("lambda", "condition", "q != 7")]
+    assert node(f, "int i = 0; i < 4; ++i")["comparisons"][0]["op"] == "<"
+    assert node(f, "total > 1000")["kind"] == "loop"
+    assert node(f, "step < 0")["kind"] == "loop"
+    assert node(f, "return total")["kind"] == "exit"
+
+
+def test_switch_try_and_if_init(base):
+    f = function(base, "Kind")
+    switch = node(f, "code")
+    cases = [n for n in f["nodes"] if n["parent"] == switch["id"]]
+    assert [(n["slot"], n["text"]) for n in cases] == [
+        ("case", "case 1"), ("case", "case 2"), ("case", "case 3"), ("case", "default")]
+    assert children(f, cases[0]) == []
+    assert children(f, cases[1]) == [("body", "assign", "m_entry = code"), ("body", "exit", "break")]
+    assert children(f, cases[2]) == [("body", "exit", "return 3")]
+    attempt = node(f, "try")
+    assert [c[:2] for c in children(f, attempt)] == [("body", "call"), ("catch", "other")]
+    touch = function(base, "Touch")
+    condition = node(touch, "int left = other.count; left > 2")
+    assert condition["comparisons"][0]["operand"] == "left"
+    assert children(touch, condition) == [("then", "assign", "m_counter = other")]
+
+
+def test_constructor_initializers(base):
+    f = function(base, "Player")
+    assert [(n["kind"], n["text"]) for n in f["nodes"]] == [
+        ("assign", "m_entry(entry)"), ("assign", "m_stamina{extra + 1}"), ("assign", "m_external = nullptr")]
+    assert [(a["name"], a["mode"]) for a in f["accesses"]] == [
+        ("Player::m_entry", "write"), ("Player::m_stamina", "write"), ("Player::m_external", "write")]
+
+
+def test_accesses_and_unresolved(base):
+    f = function(base, "Update")
+    found = {(a["name"], a["mode"]) for a in f["accesses"]}
+    assert found == {("Refs::startAtMenu", "read"), ("Player::m_stamina", "read"),
+                     ("Player::m_stamina", "readwrite"), ("Player::m_values", "write"),
+                     ("Player::m_external", "read"), ("Player::m_counter", "read")}
+    assert sorted((u["text"], u["reason"]) for u in f["unresolved"]) == [
+        ("&m_stamina", "address_taken"), ("Bump(m_entry)", "nonconst_ref"),
+        ("Fill(m_values)", "address_taken"), ("m_counter.Add(step)", "nonconst_call")]
+    touch = {(a["name"], a["mode"]) for a in function(base, "Touch")["accesses"]}
+    assert ("Player::m_counter", "write") in touch and ("Counter::count", "read") in touch
+
+
+def test_errors_fail_the_unit(tmp_path):
+    proj = project.Project.load(str(tmp_path), str(make_root(tmp_path, lambda t: t.replace("++total;", "nope;"))))
+    result = extract.run(proj, {"units": ["U1"], "files": ["src/player.cpp"]}, 1)
+    unit = result["units"][0]
+    assert unit["status"] == "failed"
+    assert unit["diagnostics"][0]["path"] == "src/player.cpp" and unit["diagnostics"][0]["line"] > 0
+    assert result["functions"] == [] and result["files"] == []
+
+
+def test_cli_plan_and_parallel_extract_are_deterministic(tmp_path):
+    settings = make_root(tmp_path, sources=("player.cpp", "player.cpp"))
+    (tmp_path / "src" / "player.cpp").write_text(
+        '#include "missing.h"\n' + (tmp_path / "src" / "player.cpp").read_text(encoding="utf-8"), encoding="utf-8")
+
+    def cli(*args):
+        subprocess.run([sys.executable, "-m", "behavioral_diff.adapters.cpp_clang", args[0], "--root",
+                        str(tmp_path), "--settings", str(settings), *args[1:]], cwd=REPO, check=True)
+
+    cli("plan", "--out", str(tmp_path / "plan.json"))
+    plan = json.loads((tmp_path / "plan.json").read_text(encoding="utf-8"))
+    assert [u["key"] for u in plan["units"]] == ["src/player.cpp#1", "src/player.cpp#2"]
+    assert sorted(plan["units"][0]["inputs"]) == ["src/player.cpp", "src/player.h"]
+    assert plan["units"][0]["unresolved_inputs"] == ["missing.h"]
+    assert len(plan["configs"]) == 1
+
+    (tmp_path / "src" / "missing.h").write_text("", encoding="utf-8")
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"units": ["U1", "U2"], "files": []}), encoding="utf-8")
+    outputs = []
+    for jobs in ("1", "2"):
+        cli("extract", "--request", str(request), "--out", str(tmp_path / f"{jobs}.json"), "--jobs", jobs)
+        outputs.append((tmp_path / f"{jobs}.json").read_bytes())
+    assert outputs[0] == outputs[1]
+    result = json.loads(outputs[0])
+    assert [u["status"] for u in result["units"]] == ["ok", "ok"]
+    assert {f["path"] for f in result["files"]} == {"src/player.cpp"}
+
+
+def test_literals_inside_macro_arguments_are_kept(base, tmp_path):
+    changed = facts(tmp_path, lambda t: t.replace("MY_ASSERT(code != 9)", "MY_ASSERT(code != 8)"))
+    assert node(function(changed, "Kind"), "MY_ASSERT(code != 8)")["shape"] != \
+        node(function(base, "Kind"), "MY_ASSERT(code != 9)")["shape"]
+
+
+def test_values_of_exit_assign_and_declare_have_candidates(base):
+    f = function(base, "Check")
+
+    def candidates(text):
+        n = node(f, text)
+        return [(c["operand"], c["op"], c["constant"]) for c in n["comparisons"]], n["booleans"]
+
+    assert candidates("return grounded && stamina >= 20") == ([("stamina", ">=", "20")], ["grounded"])
+    assert candidates("bool ok = hp > 0") == ([("hp", ">", "0")], [])
+    assert candidates("bool braced{!(hp < 100) && ready}") == ([("hp", "<", "100")], ["ready"])
+    assert candidates("ok = grounded && stamina >= 20") == ([("stamina", ">=", "20")], ["grounded"])
+    assert candidates("out.count |= stamina == 3") == ([("stamina", "==", "3")], [])
+    assert candidates("return ready") == ([], [])
+    assert candidates("bool copy = ready") == ([], [])
+
+
+def test_precompiled_header_does_not_change_the_facts(tmp_path):
+    settings = make_root(tmp_path, sources=("player.cpp", "player.cpp"))
+    database = tmp_path / "compile_commands.json"
+    entries = json.loads(database.read_text(encoding="utf-8"))
+    (tmp_path / "src" / "forced.h").write_text(
+        "#pragma once\n#define FORCED 1\ninline int forced(int v) { return v > 2; }\n", encoding="utf-8")
+    for entry in entries:
+        entry["arguments"].insert(1, "/FI" + str(tmp_path / "src" / "forced.h"))
+    database.write_text(json.dumps(entries), encoding="utf-8")
+    proj = project.Project.load(str(tmp_path), str(settings))
+    files = ["src/player.cpp", "src/player.h", "src/forced.h"]
+
+    specs = extract.precompile_specs(
+        proj, proj.units, [{"root": proj.paths.root, "directory": u.directory, "args": proj.parse_args(u)}
+                           for u in proj.units], str(tmp_path))
+    assert extract.precompile(specs[0])["included"] == ["src/forced.h"]
+
+    together = extract.run(proj, {"units": ["U1", "U2"], "files": files}, 1)
+    alone = extract.run(proj, {"units": ["U1"], "files": files}, 1)
+    assert together["units"][0]["status"] == "ok"
+    assert [f for f in together["functions"] if f["unit"] == "U1"] == alone["functions"]
+    assert [f for f in together["files"] if f["unit"] == "U1"] == alone["files"]
+    assert "forced" in {f["name"] for f in alone["functions"]}
+
+
+def test_lambda_template_argument_ignores_offset(tmp_path):
+    """テンプレート引数に入ったラムダの位置（file.cpp@123）を、変更として数えない。"""
+    code = ("namespace n { template <class T, class F> T *make(F f) { return new T(f); }\n"
+            "struct S { template <class F> S(F) {} };\n"
+            "struct Q { void run(int &); };\n"
+            "void Q::run(int &x) { auto p = make<S>([&x]() { return x; }); delete p; } }\n")
+    results = []
+    for name, pad in (("a", ""), ("b", "// 位置をずらす\n\n\n")):
+        root = tmp_path / name
+        settings = make_root(root)
+        (root / "src" / "player.cpp").write_text(pad + code, encoding="utf-8", newline="\n")
+        proj = project.Project.load(str(root), str(settings))
+        results.append(extract.run(proj, {"units": ["U1"], "files": []}, 1))
+        assert results[-1]["units"][0]["status"] == "ok"
+    assert shapes(results[0]) == shapes(results[1])
+
+
+def test_usr_offsets_are_removed_everywhere():
+    from behavioral_diff.adapters.cpp_clang.clangx import USR_OFFSET
+    usr = "c:@N@std@F@make_unique<#$@S@A#p1$R.cpp@9465@N@g@F@f#@Sa#VI0>#"
+    assert USR_OFFSET.sub(r"\1", usr) == "c:@N@std@F@make_unique<#$@S@A#p1$R.cpp@N@g@F@f#@Sa#VI0>#"
+    assert USR_OFFSET.sub(r"\1", "c:a.cpp@41@F@g") == "c:a.cpp@F@g"
+
+
+# ---- small self-made sources ---------------------------------------------
+
+def analyze(root, code, name="player.cpp", args=(), files=None, sources=None):
+    """Facts of `code` (a file of its own, without the standard library)."""
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    written = {name: code, **(files or {})}
+    for path, text in written.items():
+        (root / "src" / path).write_text(text, encoding="utf-8", newline="\n")
+    entries = [{"directory": str(root), "file": str(root / "src" / source),
+                "arguments": ["clang-cl", "/std:c++20", "/EHsc", *args, "/c", str(root / "src" / source)]}
+               for source in (sources or [name])]
+    (root / "compile_commands.json").write_text(json.dumps(entries), encoding="utf-8")
+    (root / "settings.json").write_text(
+        json.dumps({"compile_commands": str(root / "compile_commands.json")}), encoding="utf-8")
+    proj = project.Project.load(str(root), str(root / "settings.json"))
+    result = extract.run(proj, {"units": [u.id for u in proj.units], "files": [f"src/{p}" for p in written]}, 1)
+    assert all(u["status"] == "ok" for u in result["units"]), result["units"]
+    return result
+
+
+def shape_of(result):
+    """What the core compares to decide that a function changed."""
+    return sorted((f["name"], f["signature_shape"], [(n["kind"], n["slot"], n["shape"]) for n in f["nodes"]])
+                  for f in result["functions"])
+
+
+def pair(tmp_path, template, before, after, **options):
+    return [analyze(tmp_path / side, template.replace("@@", text), **options)
+            for side, text in (("before", before), ("after", after))]
+
+
+TRAITS = "template<class A, class B> constexpr bool same = false;\n"
+CONCEPT = "template<class T, class U> concept C = true;\n"
+
+CHANGES = {
+    # signature
+    "default argument": ("struct S { int f(int a = @@) { return a; } };", "1", "2"),
+    "default argument of a declaration": (
+        "struct S { int f(int a = @@); };\nint S::f(int a) { return a; }", "1", "2"),
+    "virtual": ("struct S { @@ int f(int a) { return a; } };", "", "virtual"),
+    "static": ("struct S { @@ int f(int a) { return a; } };", "", "static"),
+    "constexpr": ("@@ int f(int a) { return a; }", "", "constexpr"),
+    "inline": ("@@ int f() { return 1; }", "inline", ""),
+    "explicit": ("struct S { int m; @@ S(int a) : m(a) {} };", "", "explicit"),
+    "noexcept": ("struct S { int f(int a) @@ { return a; } };", "", "noexcept"),
+    "override": ("struct B { virtual int f() { return 1; } };\nstruct S : B { int f() @@ { return 2; } };",
+                 "override", "final"),
+    "const return": ("struct S { int a; @@ int &f() { return a; } };", "", "const"),
+    "const parameter": ("int f(@@ int a) { return a; }", "", "const"),
+    "template default": ("template<class T = @@> int f() { return sizeof(T); }", "int", "char"),
+    "requires": ("template<class T> requires (sizeof(T) > @@) int f(T) { return 1; }", "1", "4"),
+    "attribute": ("[[@@]] int f() { return 1; }", "nodiscard", "deprecated"),
+    # expressions
+    "fold operator": ("template<class... A> bool f(A... a) { return (a @@ ...); }", "&&", "||"),
+    "fold direction": ("template<class... A> auto f(A... a) { return @@; }", "(a - ...)", "(... - a)"),
+    "variable template argument": (
+        TRAITS + "template<class T> int f(T) { if constexpr (same<T, @@>) return 1; return 0; }", "int", "char"),
+    "concept argument": (
+        CONCEPT + "template<class T> int f(T) { if constexpr (C<T, @@>) return 1; return 0; }", "int", "char"),
+    "trait builtin": ("template<class T> int f() { return __is_same(T, @@); }", "int", "char"),
+    "structured binding": ("struct D { int a; int b; };\nint f(D d) { auto [@@] = d; return x; }", "x, y", "y, x"),
+    "range-for init": (
+        "int g(int);\nint f(int (&v)[3]) { int s = 0; for (int k = g(@@); int x : v) s += x + k; return s; }",
+        "1", "2"),
+    "template base argument": (
+        "template<int N> struct B { B(int) {} };\nstruct S : B<3> { S() : B<3>(@@) {} };", "1", "2"),
+    "member value initialization": ("struct S { int m; S() @@ {} };", "", ": m()"),
+    # statements and local declarations
+    "label position": (
+        "void g(); void h();\nint f(int i) { @@ if (i < 3) { i++; goto L; } return i; }", "L: g(); h();",
+        "g(); L: h();"),
+    "local field type": ("int f() { struct L { @@ a; }; return sizeof(L); }", "int", "char"),
+    "local method name": ("void f() { struct L { int @@() { return 1; } int c() { return 2; } }; }", "a", "b"),
+    "local enum order": ("int f() { enum E { @@ }; return A; }", "A, B", "B, A"),
+    "local alias": ("int f() { using T = @@; return sizeof(T); }", "int", "char"),
+    "thread_local": ("int f() { static @@ int n = 0; return ++n; }", "", "thread_local"),
+    "const reference": ("int f(int &v) { @@ int &r = v; return r; }", "", "const"),
+    "static_assert": ("int f() { static_assert(sizeof(int) >= @@); return 1; }", "2", "4"),
+    "asm": ('void f() { __asm__("@@"); }', "nop", "int3"),
+}
+
+
+@pytest.mark.parametrize("case", CHANGES)
+def test_change_of_meaning_is_visible(tmp_path, case):
+    before, after = pair(tmp_path, *CHANGES[case])
+    assert shape_of(before) != shape_of(after)
+
+
+@pytest.mark.parametrize("case", CHANGES)
+def test_layout_of_the_same_code_is_not_a_change(tmp_path, case):
+    template, text, _ = CHANGES[case]
+    code = template.replace("@@", text)
+    before = analyze(tmp_path / "before", code)
+    after = analyze(tmp_path / "another" / "root", "// moved\n\n\n" + code.replace("{ ", "{ /* c */\n   "))
+    assert shape_of(before) == shape_of(after)
+    assert [f["tokens"] for f in before["functions"]] == [f["tokens"] for f in after["functions"]]
+    assert [f["key"] for f in before["functions"]] == [f["key"] for f in after["functions"]]
+
+
+def test_tokens_cover_the_whole_definition_only(tmp_path):
+    code = ("template<class T>\nstruct S { int f() { return 1; } };\nint g() {\n#ifdef FOO\n  return @@;\n#endif\n"
+            "  return 0;\n}\nint h() { return 2; }")
+    before, after = pair(tmp_path, code, "1", "2")
+    tokens = [{f["name"]: f["tokens"] for f in r["functions"]} for r in (before, after)]
+    assert tokens[0]["g"] != tokens[1]["g"] and tokens[0]["h"] == tokens[1]["h"]
+    # The change in the inactive branch is also outside the shapes.
+    assert outside(before) != outside(after)
+
+
+def test_inactive_code_outside_the_shapes_ignores_layout(tmp_path):
+    code = "int g() {\n#ifdef FOO\n  return 1;\n#endif\n  return 0;\n}\n"
+    before = analyze(tmp_path / "before", code)
+    after = analyze(tmp_path / "after", "\n\n" + code.replace("return 1;", "return  1; // c"))
+    assert outside(before) == outside(after)
+
+
+def test_parameter_names_are_not_part_of_the_signature(tmp_path):
+    code = ("template<class @T> struct S { @T f(@T @a, int @b = 1) noexcept(sizeof(@a) > 1); };\n"
+            "template<class @T> @T S<@T>::f(@T @a, int @b) noexcept(sizeof(@a) > 1) { return @a; }\n"
+            "template<int @N> int g(int @x) requires (@N > 0) { return @x + @N; }\n")
+    before = analyze(tmp_path / "before", code.replace("@", ""))
+    after = analyze(tmp_path / "after", code.replace("@", "other_"))
+    assert [f["signature_shape"] for f in before["functions"]] == [f["signature_shape"] for f in after["functions"]]
+
+
+@pytest.mark.parametrize("inside, outside_class", [
+    ("virtual int f(int a = 1) const { return a; }",
+     "virtual int f(int a = 1) const;\n};\nint S::f(int a) const { return a; }"),
+    ("static void f() {}", "static void f();\n};\nvoid S::f() {}"),
+    ("explicit S(int a) : m(a) {}", "explicit S(int a);\n};\nS::S(int a) : m(a) {}"),
+    ("[[nodiscard]] int f() noexcept { return 1; }",
+     "[[nodiscard]] int f() noexcept;\n};\nint S::f() noexcept { return 1; }"),
+])
+def test_moving_a_definition_out_of_its_class_keeps_the_signature(tmp_path, inside, outside_class):
+    before = analyze(tmp_path / "before", "struct S { int m;\n" + inside + "\n};")
+    after = analyze(tmp_path / "after", "struct S { int m;\n" + outside_class)
+    assert [f["signature_shape"] for f in before["functions"]] == [f["signature_shape"] for f in after["functions"]]
+
+
+def test_moving_a_template_member_out_of_its_class_keeps_the_signature(tmp_path):
+    before = analyze(tmp_path / "before", "template<class T> struct S { T f(T a) { return a; } };")
+    after = analyze(tmp_path / "after",
+                    "template<class T> struct S { T f(T a); };\ntemplate<class T> T S<T>::f(T a) { return a; }")
+    assert shape_of(before) == shape_of(after)
+
+
+@pytest.mark.parametrize("code", [
+    "template<class T> requires (sizeof(T) == 1) int f(T) { return 1; }\n"
+    "template<class T> requires (sizeof(T) == 4) int f(T) { return 2; }\n",
+    "template<class T> struct S { int f() requires (sizeof(T) == 1) { return 1; }\n"
+    "int f() requires (sizeof(T) == 4) { return 2; } };\n",
+    "template<class T> struct S { int f() { return 0; } };\n"
+    "template<class T> requires (sizeof(T) == 1) struct S<T> { int f() { return 1; } };\n"
+    "template<class T> requires (sizeof(T) == 4) struct S<T> { int f() { return 2; } };\n",
+    "template<class T> concept A = sizeof(T) == 1;\ntemplate<class T> concept B = sizeof(T) == 4;\n"
+    "template<A T> int f(T) { return 1; }\ntemplate<B T> int f(T) { return 2; }\n",
+])
+def test_functions_that_differ_only_in_constraints_are_all_kept(tmp_path, code):
+    expected = code.count("int f(")
+    before = analyze(tmp_path / "before", code)
+    after = analyze(tmp_path / "after", "\n\n" + code)
+    keys = [f["key"] for f in before["functions"]]
+    assert len(set(keys)) == len(keys) == expected
+    assert keys == [f["key"] for f in after["functions"]]
+
+
+@pytest.mark.parametrize("code", [
+    "int f() { struct { int a; } q{1}; auto z = q; return z.a; }",
+    "template<class T> int g(T t) { return t(); }\nint f() { auto l = [] { return 1; }; return g(l); }",
+    "struct { int a; } q;\nint f() { return q.a; }",
+    "static const struct { int a; const char *n; } table[] = {{1, \"a\"}};\nint f() { return table[0].a; }",
+    "struct A { struct { int a; } q; union { int u; float w; }; int f() { return q.a + u; } };",
+    "template<int N> struct S { int f() { return N; } };",
+    "template<int N> struct S { int f(); };\ntemplate<int N> int S<N>::f() { return N; }",
+    "template<class T, int N> struct S { int f(T t) { return N + t.x; } };",
+    "namespace { auto L = [] { return 1; }; }\nint f() { auto z = L; return z(); }",
+])
+def test_positions_and_roots_leave_no_trace_in_shapes(tmp_path, code):
+    before = analyze(tmp_path / "before", code)
+    after = analyze(tmp_path / "elsewhere" / "after", "// p\n\n\n" + code)
+    assert shape_of(before) == shape_of(after)
+    assert [f["key"] for f in before["functions"]] == [f["key"] for f in after["functions"]]
+
+
+def test_template_parameters_stay_distinct(tmp_path):
+    before, after = pair(tmp_path, "template<int N, int M> struct S { int f() { return @@; } };", "N", "M")
+    assert shape_of(before) != shape_of(after)
+
+
+def test_renaming_a_file_does_not_change_the_callers(tmp_path):
+    code = "static int h(int a) { return a; }\nnamespace { int k() { return 1; } }\nint f() { return h(2) + k(); }\n"
+    before = analyze(tmp_path / "before", code, name="a.cpp")
+    after = analyze(tmp_path / "after", code, name="c.cpp")
+    assert shape_of(before) == shape_of(after)
+    assert any("a.cpp" in f["key"] for f in before["functions"])
+    changed = analyze(tmp_path / "changed", code.replace("h(2)", "k()"), name="a.cpp")
+    assert shape_of(before) != shape_of(changed)
+
+
+LINE_MACROS = ("void g(int);\n#define MX 3\n#define HERE __LINE__\n#define WRAPPED HERE\n"
+               "#define LOG(x) do { g(42); g(__LINE__); } while (0)\n")
+
+
+def test_macro_constants_that_equal_the_line_number_are_values(tmp_path):
+    # `return a > MX;` is on line 3 of the first version.
+    before = analyze(tmp_path / "before", "#define MX 3\n\nbool f(int a) { return a > MX; }\n")
+    moved = analyze(tmp_path / "moved", "#define MX 3\n\n\nbool f(int a) { return a > MX; }\n")
+    changed = analyze(tmp_path / "changed", "#define MX 4\n\n\nbool f(int a) { return a > MX; }\n")
+    assert shape_of(before) == shape_of(moved)
+    assert shape_of(before) != shape_of(changed)
+
+
+def test_line_numbers_from_macros_are_ignored(tmp_path):
+    code = LINE_MACROS + "int f() {\n  LOG(1);\n  auto l = [] { return WRAPPED + HERE; };\n  return HERE;\n}\n"
+    before = analyze(tmp_path / "before", code)
+    after = analyze(tmp_path / "after", "\n\n\n" + code)
+    assert shape_of(before) == shape_of(after)
+    changed = analyze(tmp_path / "changed", code.replace("g(42)", "g(43)"))
+    assert shape_of(before) != shape_of(changed)
+
+
+LIBRARY = {
+    "lib.h": "#pragma once\n#ifndef LIMIT\n#define LIMIT 3\n#endif\nconstexpr int kLimit = LIMIT;\n",
+    "area.h": "#pragma once\nint area(int);\n",
+    "area2.h": "#pragma once\ndouble area(double);\n",
+    "forced.h": "#pragma once\nvoid g(int);\n#define CHECK(x) do { if (!(x)) g(__LINE__); } while (0)\n"
+                "inline void check(int a) {\n  CHECK(a > 1);\n#ifdef NOPE\n  g(2);\n#endif\n}\n",
+}
+
+
+@pytest.mark.parametrize("first, second", [
+    ("#define LIMIT 9\n#include <lib.h>\nbool f(int a) { return a > kLimit; }", "#include <lib.h>\nint q;"),
+    ("#include <area.h>\nint f(double d) { return area(d); }", "#include <area.h>\n#include <area2.h>\nint q;"),
+    ("int f(int a) { CHECK(a > 2); return a; }", "int q;"),
+])
+def test_units_analyzed_together_give_the_same_facts(tmp_path, first, second):
+    external = tmp_path / "library"
+    external.mkdir()
+    for name, text in LIBRARY.items():
+        (external / name).write_text(text, encoding="utf-8")
+    root = tmp_path / "root"
+    (root / "src").mkdir(parents=True)
+    shutil.copy(external / "forced.h", root / "src" / "forced.h")
+    args = ["/I" + str(external), "/FI" + str(root / "src" / "forced.h")]
+    both = analyze(root, first, name="a.cpp", args=args, sources=["a.cpp", "b.cpp"],
+                   files={"b.cpp": second, "forced.h": LIBRARY["forced.h"]})
+    alone = analyze(root, first, name="a.cpp", args=args, files={"b.cpp": second, "forced.h": LIBRARY["forced.h"]})
+    for key in ("functions", "files"):
+        assert [f for f in both[key] if f["unit"] == "U1"] == alone[key]
+
+
+def test_an_include_missing_in_one_unit_still_fails(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.h").write_text("#pragma once\nconstexpr int kLimit = 3;\n", encoding="utf-8")
+    (tmp_path / "src" / "a.cpp").write_text("int g() { return kLimit; }", encoding="utf-8")
+    (tmp_path / "src" / "b.cpp").write_text('#include "lib.h"\nint q;', encoding="utf-8")
+    entries = [{"directory": str(tmp_path), "file": str(tmp_path / "src" / n),
+                "arguments": ["clang-cl", "/c", str(tmp_path / "src" / n)]} for n in ("a.cpp", "b.cpp")]
+    (tmp_path / "cc.json").write_text(json.dumps(entries), encoding="utf-8")
+    (tmp_path / "s.json").write_text(json.dumps({"compile_commands": str(tmp_path / "cc.json")}), encoding="utf-8")
+    proj = project.Project.load(str(tmp_path), str(tmp_path / "s.json"))
+    result = extract.run(proj, {"units": ["U1", "U2"], "files": []}, 1)
+    assert [u["status"] for u in result["units"]] == ["failed", "ok"]

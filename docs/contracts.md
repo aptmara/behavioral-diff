@@ -1,0 +1,162 @@
+# 受け渡し形式（実装の基準）
+
+技術設計書 §1・§4 を実装用に確定したもの。文字コードはUTF-8。パスは作業ルートからの相対で `/` 区切り。JSONの知らない項目は無視する。
+
+## 1. 言語アダプタの呼び出し
+
+別プロセス。終了値0で成功、それ以外は全対象が解析不能。標準エラーは診断用。
+
+```
+python -m behavioral_diff.adapters.cpp_clang plan    --root DIR --settings FILE --out FILE
+python -m behavioral_diff.adapters.cpp_clang extract --root DIR --settings FILE --request FILE --out FILE [--jobs N]
+```
+
+`--settings` はアダプタ固有の設定JSON。核は中身を解釈しない。C++アダプタでは次を使う。
+
+```json
+{"compile_commands":"C:/path/compile_commands.json","resource_dir":"C:/.../lib/clang/18","system_includes":["C:/..."],"extra_args":["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]}
+```
+
+### plan の出力
+
+```json
+{
+  "facts_schema": 1,
+  "adapter": {"name":"cpp-clang","version":"0.1.0","language":"C++"},
+  "capabilities": ["statements","paths","typed_comparisons","state_accesses"],
+  "extensions": [".c",".cc",".cpp",".cxx",".h",".hh",".hpp",".hxx",".inl"],
+  "labels": {"state":"メンバ変数","build_condition":"コンパイル条件","state_note":"静的解析で検出した範囲。ポインタや参照経由は漏れる場合があります"},
+  "configs": [{"id":"K1","identity":"hash","fields":{"std":"c++20"}}],
+  "units": [{"id":"U1","key":"src/a.cpp","config":"K1","inputs":{"src/a.cpp":"sha256","src/a.h":"sha256"},"unresolved_inputs":[]}]
+}
+```
+
+`inputs` は作業ルート内のファイルだけ。
+
+### extract の要求
+
+```json
+{"units":["U1"],"files":["src/a.cpp","src/a.h"]}
+```
+
+`files` は事実がほしいファイル。各単位の主ファイルは `files` になくても常に返す。
+
+### extract の出力
+
+plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に加えて次を返す。
+
+```json
+{
+  "units": [{"id":"U1","key":"src/a.cpp","config":"K1","status":"ok","diagnostics":[]}],
+  "files": [{"path":"src/a.cpp","unit":"U1","outside_shape":"hash"}],
+  "functions": [{
+    "key":"opaque", "scope":"game::Player", "name":"CanJump", "display":"game::Player::CanJump(int, bool)",
+    "unit":"U1", "range":{"path":"src/a.cpp","start":27,"end":40}, "signature_shape":"hash",
+    "tokens":"hash",
+    "nodes": [],
+    "accesses":[{"name":"Player::stamina","mode":"read","line":28}],
+    "unresolved":[{"text":"Fill(&m_x)","line":30,"reason":"address_passed"}]
+  }],
+  "declarations": []
+}
+```
+
+- `status` は `ok` か `failed`。`failed` の単位の `functions` と `files` は出さない。`diagnostics` は `{"path","line","message"}`。
+- 同じヘッダーの関数は、使った単位ごとに重複して出してよい。集約は核が行う。
+- `mode` は `read`、`write`、`readwrite`。
+- `tokens` は任意の文字列で、関数の範囲の字句列のハッシュ（空白とコメントは含まない）。新旧で対応した関数のシグネチャと flow に差がなく、両方に `tokens` があって値が違うときは「変更なし」にせず、`unclassified_changed` の警告を出す。
+
+### nodes（文の木）
+
+経路は、構造化された文の木で表す。
+
+```json
+{"id":"N1","parent":null,"slot":"body","order":0,"kind":"condition","shape":"hash","text":"grounded && stamina >= 10",
+ "line":28,"end_line":31,"branches":2,
+ "comparisons":[{"operand":"stamina","op":">=","constant":"10","min":"-2147483648","max":"2147483647","certain":true}],
+ "booleans":["grounded"]}
+```
+
+| 項目 | 規則 |
+|---|---|
+| parent, slot, order | 親と、親の中の位置。slot は `body`、`then`、`else`、`case`、`catch`、`lambda` |
+| kind | `condition`（if）、`loop`、`switch`、`case`、`assign`、`call`、`declare`、`exit`、`try`、`other` |
+| shape | **子を含まない**、その文自身の構造ハッシュ。if は条件式だけ。位置と書式に依存しない |
+| text | 表示用。空白を1つに詰め、最大200文字。ifは条件式、ラムダ本体は `{…}` |
+| branches | その節の分岐数。if・ループ・case は1、式の中の `&&` `\|\|` `?:` を各1で加える |
+| comparisons, booleans | condition・loop の条件と、exit・assign・declare の式。後者の booleans は、式に整数の比較がある場合だけ付ける。なければ空配列。整数は10進文字列 |
+
+複合文の波かっこ自体は節にしない。
+
+## 2. report.json
+
+```json
+{
+  "schema": 1,
+  "title": "変更の題名",
+  "comparison": {"before":"sha","after":"sha","before_label":"","after_label":"","repo_url":null},
+  "adapters": [{"name":"cpp-clang","version":"0.1.0","language":"C++","facts_schema":1,"capabilities":[],"labels":{}}],
+  "summary": {"changed":3,"added":1,"removed":0,"unchanged":40,"unclassified":0,"units_total":5,"units_ok":4,"units_failed":1,"unsupported_files":0,"outside_changed":1},
+  "warnings": [{"kind":"unit_failed","path":"src/b.cpp","message":"解析できませんでした","detail":"最初の診断"}],
+  "files": [{
+    "path":"src/a.cpp","status":"modified","analyzed":true,"lines":{"added":31,"removed":8},
+    "functions":["F001"],
+    "unchanged_functions":[{"display":"game::Player::Tick()","short_name":"Tick","line":80}],
+    "unclassified_functions":[],
+    "outside_changed":false
+  }],
+  "functions": [{
+    "id":"F001","adapter":"cpp-clang","display":"game::Player::CanJump(int, bool)","short_name":"Player::CanJump",
+    "match":"same_signature","status":"static_only","reason":"execution_not_enabled",
+    "before":{"path":"src/a.cpp","start":27,"end":29},"after":{"path":"src/a.cpp","start":27,"end":31},
+    "configs":["C001"],
+    "changes":[{
+      "id":"D001","kind":"condition_changed",
+      "before":{"path":"src/a.cpp","line":28,"text":"stamina >= 10"},
+      "after":{"path":"src/a.cpp","line":28,"text":"stamina > 10"},
+      "context":["grounded"],
+      "candidates":{"stamina":["9","10","11"],"grounded":["true","false"]}
+    }],
+    "flow":[],
+    "structure":{
+      "lines":{"added":3,"removed":1},
+      "branches":{"before":1,"after":2},
+      "state_accesses":[{"name":"Player::velocity","before":[],"after":["write"]}],
+      "unresolved_accesses":[]
+    },
+    "observations":[]
+  }],
+  "declarations":[], "config_changes":[]
+}
+```
+
+- `before_display`・`after_display`: 新旧それぞれの表示名。ない側は null。
+- `files.status`: added、modified、deleted、renamed。
+- `configs`（最上位）: `{id, adapter, before, after}`。`functions.configs` の参照先。
+- `unresolved_accesses` の要素は、どちらの版にあるかを `side`（`before`・`after` の配列）で持つ。
+- `match`: same_signature、signature_changed、added、removed、ambiguous。added と removed では、ない側の `before`・`after`・`branches` の値を null にする。
+- `warnings.kind`: unit_failed、before_failed、unsupported_language、config_changed、outside_changed、unresolved_file、outside_unknown、input_unchecked、unit_one_sided、unclassified_changed。
+  - `outside_changed`: 関数外、または今の構成で無効な部分（C++の無効な `#if` 側など）の変更。追加・削除されたファイルは、ある側の `outside_shape` があれば出す。
+  - `outside_unknown`: 新旧にパスがあるのに `outside_shape` が片方にしかなく、関数外を比較できない。解析の失敗を示したファイルには重ねない。
+  - `input_unchecked`: 選んだ単位の `inputs` に、新旧で内容が違うか片方の版にしかないパスがあり、`files` にも他の警告にも現れない（Git の差分に出ない作業ツリーの変更、対象外の拡張子、生成ヘッダーなど）。内容が同じ改名は除く。件数が多くても種類ごとに1件にまとめる。`path` は1件のときだけ。
+  - `unit_one_sided`: ファイルは両版にあるのに、片方の版の plan にしか解析単位がない。その単位だけから来た関数は追加・削除に数えない。版ごとに1件にまとめる。
+  - `unclassified_changed`: 関数内に分類できない変更がある（`tokens` の項）。`path` は変更後、`detail` は関数の `display`。同じ関数は1件。その関数は `summary.unchanged` と `unchanged_functions` に含めず、`summary.unclassified` と `files[].unclassified_functions` に入れる。別の構成で変更した関数に数えたものも、この件数に含むことがある。
+- 改名された解析単位（Git の改名で `key` が変わったもの）は、新旧で同じ単位として失敗の判定と件数に使う。
+- 同じ `key` の関数が複数の構成にある場合は、同じ解析単位の中で、構成の `identity` が一致するもの、内容が完全に一致するもの、順番、の優先で組にする。
+- `changes.kind`: `<節のkind>_<added|removed|changed>`。`context` は変更点を囲む条件の文を外側から並べる。slot が `lambda` の子には、親の条件を `context` に足さない。追加・削除は最上位の節だけを1件とし、`"descendants"` に子孫の追加・削除された文の数を付ける（`moved` の文は数えない）。囲まれた、または囲みが外れた既存の文の数は `"moved"` に付ける。
+- `files` はGitで変更されたファイルのうち対応する拡張子のもの。変更関数の並びは、条件・経路の変更、その他、行番号の順。
+
+### flow（新旧を重ねた木）
+
+```json
+[{"op":"fold","slot":"body","count":6},
+ {"op":"changed","kind":"condition","slot":"body","before":{"line":28,"text":"a"},"after":{"line":28,"text":"b"},
+  "children":[{"op":"added","kind":"call","slot":"then","before":null,"after":{"line":29,"text":"Jump()"},"children":[]}]}]
+```
+
+- `op`: same、added、removed、changed、fold。same は、子に変更を含む節か、単独の未変更の節。
+- `paths` を申告しないアダプタでは `flow` を空にし、`changes` だけを出す。
+- 同じ slot で連続し、内側にも変更のない same は、2件以上なら fold にまとめる。count は子孫も含む文の数。
+- 条件・ループ・try で囲んだ（外した）だけの文は、追加（削除）された節の子を `op:"same"` にして `"moved":true` を付け、`before` に旧位置、`after` に新位置を入れる。元の位置の削除（外側の追加）は出さない。`moved` の節は fold にまとめない。
+- 移動とみなすのは、対応の取れた節をまたがず、移動どうしと旧側・新側の相対順序が保たれるものだけ。まるごと移動した囲みは、その子を使った対応を同時に持たない。条件に合わない文は削除と追加で示す。
+- 並びは旧側と新側の順の両方に合わせる（移動した文を持つ削除された囲みは、移動先の位置に置く）。移動した文の間に追加がある場合は、片方の順を表せない。
