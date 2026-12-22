@@ -1,6 +1,7 @@
 """Facts of one function: shapes, statement tree, comparisons and state accesses."""
 
 import hashlib
+import posixpath
 import re
 
 from .clangx import (ANONYMOUS_AT, INTEGERS, K, SIGNED, T, binary_operator, evaluate, full_type_name, is_local, shape_usr,
@@ -214,6 +215,8 @@ class Shapes:
         if re.match(rb'(u8|[uUL])?R?"', head):
             return value
         body = value[value.find('"') + 1:-1].replace("\\\\", "/").replace("\\", "/").lower()
+        if "/" in body:  # `#include "../x.h"` leaves the ".." in __FILE__
+            body = posixpath.normpath(body)
         path = self.context.rel.lower()
         if body and (body == path or body.endswith("/" + path) or
                      (path.endswith("/" + body) and "." in body) or body == path.rsplit("/", 1)[-1]):

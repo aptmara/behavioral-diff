@@ -556,3 +556,14 @@ def test_an_include_missing_in_one_unit_still_fails(tmp_path):
     proj = project.Project.load(str(tmp_path), str(tmp_path / "s.json"))
     result = extract.run(proj, {"units": ["U1", "U2"], "files": []}, 1)
     assert [u["status"] for u in result["units"]] == ["failed", "ok"]
+
+
+def test_file_macro_does_not_depend_on_how_the_header_is_included(tmp_path):
+    # `..` stays in __FILE__, together with the folder the sources are checked out to.
+    header = "#pragma once\nvoid g(const char*);\n#define LOG() g(__FILE__)\ninline void f() { LOG(); }\n"
+    shapes = []
+    for name, source, include in (("a", "ui/a.cpp", "../log.h"), ("b", "ui/a.cpp", "../log.h"),
+                                  ("c", "x/y/b.cpp", "../../log.h"), ("d", "c.cpp", "log.h")):
+        (tmp_path / name / "src" / source).parent.mkdir(parents=True)
+        shapes.append(shape_of(analyze(tmp_path / name, f'#include "{include}"\n', source, files={"log.h": header})))
+    assert shapes[0] and all(s == shapes[0] for s in shapes)
