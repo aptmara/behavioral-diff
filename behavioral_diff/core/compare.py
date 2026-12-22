@@ -363,12 +363,12 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
             record, inactive = _function_record(pair, name, capabilities, added_lines, removed_lines, config_table)
             if record is None:
                 old, function = pair.before.function, pair.after.function
-                hidden = old.tokens is not None and function.tokens is not None and old.tokens != function.tokens
+                differs = old.tokens is not None and function.tokens is not None and old.tokens != function.tokens
                 identity = (name, function.path, function.key)
-                (unclassified if hidden else unchanged).setdefault(identity, {
+                (unclassified if differs else unchanged).setdefault(identity, {
                     "display": function.display, "short_name": short_name(function.scope, function.name),
                     "line": function.start})
-                if hidden and inactive:
+                if differs and inactive:
                     inactive_hidden.add(identity)
             else:
                 record["_inactive"] = _always_inactive(pair.after.inactive) if pair.after else []

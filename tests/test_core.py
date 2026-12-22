@@ -225,7 +225,7 @@ def test_csharp_like_facts():
 
 
 def report_of(before_units, after_units, before_functions, after_functions, outside=("same", "same"),
-              changed_path="src/a.cpp"):
+              changed_path="src/a.cpp", hidden=None):
     """plan から report までを、プロセスを使わずに通す。"""
     plans, extracts = [], []
     for units, functions, shape_ in ((before_units, before_functions, outside[0]),
@@ -238,7 +238,7 @@ def report_of(before_units, after_units, before_functions, after_functions, outs
     changed = [ChangedFile("modified", changed_path, changed_path, {1}, {1})]
     run = AdapterRun(frozenset({".cpp", ".h"}), select(plans[0], plans[1], changed, {".cpp", ".h"}),
                      plans[0], plans[1], extracts[0], extracts[1])
-    return build_report([run], changed, {"before": "a", "after": "b"}, "t")
+    return build_report([run], changed, {"before": "a", "after": "b"}, "t", hidden=hidden)
 
 
 def test_outside_change_is_warned():
@@ -726,6 +726,19 @@ def test_one_function_in_two_configs_is_counted_once():
     (changed,) = report["functions"]
     assert changed["inactive_changes"] == [{"side": "before", "start": 3, "end": 5},
                                            {"side": "after", "start": 3, "end": 5}]
+
+
+@pytest.mark.parametrize("token", ["a", "b"])
+def test_inactive_lines_are_handed_over_even_with_functions_that_did_not_change(token):
+    """変更のない関数や分類できない関数が並んでも、無効な行の範囲を呼び出し側へ渡せる。"""
+    def one(name, text, token):
+        return function(name, [node("call", text)], end=40, tokens=token, inactive=inactive((3, 5, "p")), unit="U1")
+
+    hidden: dict = {}
+    report = report_of([UNIT], [dict(UNIT, inputs={"src/a.cpp": "h2"})], [one("F", "A()", "a"), one("G", "C()", "a")],
+                       [one("F", "B()", "b"), one("G", "C()", token)], hidden=hidden)
+    assert report["summary"]["unclassified"] == (token == "b")
+    assert hidden == {report["functions"][0]["id"]: [[3, 5]]}
 
 
 # ---- context
