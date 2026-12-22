@@ -1,0 +1,98 @@
+name: Behavioral Diff
+description: C++ の PR を比べて、コード構造の変化のレポートを出す（Windows/MSVC、CMake のみ）
+
+inputs:
+  base:
+    description: 比較元のコミット（実際の変更前は head との共通祖先）
+    # pull_request.base.sha は古いことがあるので、pull_request ではマージコミットの第1親を使う
+    default: ${{ github.event_name == 'pull_request' && format('{0}^1', github.sha) || github.event.pull_request.base.sha }}
+  head:
+    description: 比較先のコミット
+    default: ${{ github.event.pull_request.head.sha }}
+  title:
+    description: レポートの題名
+    default: ${{ github.event.pull_request.title }}
+  cmake-args:
+    description: cmake に足す引数（1行1個）
+    default: ""
+  targets:
+    description: 解析する CMake のターゲット（1行1個。空ならすべて）
+    default: ""
+  ignore-defines:
+    description: 値の違いを構成の変化に数えないマクロ名（1行1個）
+    default: ""
+  toolset:
+    description: MSVC の版
+    default: "14.44"
+  artifact-name:
+    description: 成果物の名前
+    default: behavioral-diff
+  retention-days:
+    description: 成果物の保存日数（空ならリポジトリの設定）
+    default: ""
+
+outputs:
+  report-dir:
+    description: レポートを置いたフォルダ
+    value: ${{ steps.compare.outputs.report-dir }}
+  exit-code:
+    description: 比較の終了値（0 正常、2 解析エラー、3 出力エラー）
+    value: ${{ steps.compare.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - id: python
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      with:
+        python-version: "3.12"
+
+    # cwd を PR の作業ツリーにしない（置かれた .py が import されないようにする）
+    - name: 依存を入れる
+      shell: pwsh
+      working-directory: ${{ github.action_path }}
+      env:
+        BD_PYTHON: ${{ steps.python.outputs.python-path }}
+      run: |
+        $venv = Join-Path $env:RUNNER_TEMP 'behavioral-diff-venv'
+        & $env:BD_PYTHON -m venv $venv
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & "$venv\Scripts\python.exe" -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+        exit $LASTEXITCODE
+
+    - id: compare
+      name: 比較
+      shell: pwsh
+      working-directory: ${{ github.action_path }}
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+        PYTHONUTF8: "1"
+        BEHAVIORAL_DIFF_REPO: ${{ github.workspace }}
+        BEHAVIORAL_DIFF_BASE: ${{ inputs.base }}
+        BEHAVIORAL_DIFF_HEAD: ${{ inputs.head }}
+        BEHAVIORAL_DIFF_TITLE: ${{ inputs.title }}
+        BEHAVIORAL_DIFF_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        BEHAVIORAL_DIFF_CMAKE_ARGS: ${{ inputs.cmake-args }}
+        BEHAVIORAL_DIFF_TARGETS: ${{ inputs.targets }}
+        BEHAVIORAL_DIFF_IGNORE_DEFINES: ${{ inputs.ignore-defines }}
+        BEHAVIORAL_DIFF_TOOLSET: ${{ inputs.toolset }}
+      run: |
+        $env:BEHAVIORAL_DIFF_WORK = Join-Path $env:RUNNER_TEMP 'behavioral-diff-work'
+        $env:BEHAVIORAL_DIFF_OUT = Join-Path $env:RUNNER_TEMP 'behavioral-diff-report'
+        "report-dir=$env:BEHAVIORAL_DIFF_OUT" >> $env:GITHUB_OUTPUT
+        & (Join-Path $env:RUNNER_TEMP 'behavioral-diff-venv\Scripts\python.exe') -m behavioral_diff.ci
+        $code = $LASTEXITCODE
+        "exit-code=$code" >> $env:GITHUB_OUTPUT
+        exit $code
+
+    # 比較が失敗しても上げる。ジョブは比較の手順の失敗で失敗になる
+    - name: レポートを保存
+      if: always()
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          ${{ runner.temp }}/behavioral-diff-report/report.json
+          ${{ runner.temp }}/behavioral-diff-report/summary.md
+          ${{ runner.temp }}/behavioral-diff-report/index.html
+        retention-days: ${{ inputs.retention-days }}

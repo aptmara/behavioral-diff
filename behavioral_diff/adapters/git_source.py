@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -17,10 +18,10 @@ _HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _STATUS = {"A": "added", "D": "deleted", "M": "modified", "T": "modified", "R": "renamed", "C": "added"}
 
 
-def _git(root: Path, *args: str) -> bytes:
+def _git(root: Path, *args: str, env: dict | None = None) -> bytes:
     command = ["git", "-C", str(root), "-c", "core.quotepath=false", *args]
     try:
-        done = subprocess.run(command, capture_output=True, timeout=300)
+        done = subprocess.run(command, capture_output=True, timeout=300, env={**os.environ, **(env or {})})
     except (OSError, subprocess.TimeoutExpired) as error:
         raise GitError(f"git を実行できません: {error}") from error
     if done.returncode != 0:
@@ -31,6 +32,18 @@ def _git(root: Path, *args: str) -> bytes:
 class GitSource:
     def head_sha(self, root: Path) -> str:
         return _git(root, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+
+    def commit_sha(self, root: Path, revision: str) -> str:
+        return _git(root, "rev-parse", "--verify", "--end-of-options",
+                    f"{revision}^{{commit}}").decode("ascii").strip()
+
+    def add_worktree(self, root: Path, path: Path, commit: str) -> None:
+        """作業ツリーを作る。LFS の実体は取らない。"""
+        _git(root, "worktree", "add", "--detach", str(path), commit, env={"GIT_LFS_SKIP_SMUDGE": "1"})
+
+    def remove_worktree(self, root: Path, path: Path) -> None:
+        # ビルド先が未追跡で残るので --force が要る
+        _git(root, "worktree", "remove", "--force", str(path))
 
     def merge_base(self, root: Path, base: str, head: str) -> str:
         return _git(root, "merge-base", base, head).decode("ascii").strip()

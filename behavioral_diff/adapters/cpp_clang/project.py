@@ -90,7 +90,10 @@ class Project:
     @classmethod
     def load(cls, root, settings_path):
         with open(settings_path, encoding="utf-8-sig") as f:
-            return cls(root, json.load(f))
+            settings = json.load(f)
+        if "error" in settings:  # 準備の失敗。呼び出し側は最終行だけを理由にするので、1行にする
+            raise RuntimeError("準備に失敗しました: " + " ".join(str(settings["error"]).split()))
+        return cls(root, settings)
 
     def parse_args(self, unit):
         s = self.settings
@@ -191,7 +194,8 @@ class Project:
                     if not value and i + 1 < len(argv):
                         i += 1
                         value = argv[i]
-                    target.append(os.path.normpath(os.path.join(unit.directory, value)))
+                    # /FI は書かれたまま返し、_scan でビルド先から順に探す
+                    target.append(value if target is forced else os.path.normpath(os.path.join(unit.directory, value)))
                     break
             i += 1
         dirs += self.settings.get("system_includes", [])
@@ -224,7 +228,14 @@ class Project:
         for unit in units:
             dirs, forced = self._search_dirs(unit)
             inputs, unresolved, visited = {}, set(), set()
-            stack = [unit.path, *reversed(forced)]
+            found_forced = []
+            for name in forced:
+                target = resolve(name, True, unit.directory, dirs)
+                if target:
+                    found_forced.append(target)
+                else:
+                    unresolved.add(name)
+            stack = [unit.path, *reversed(found_forced)]
             while stack:
                 path = stack.pop()
                 if os.path.normcase(path) in visited:
@@ -261,7 +272,8 @@ class Project:
         units = [{"id": unit.id, "key": unit.key, "config": unit.config,
                   "inputs": inputs, "unresolved_inputs": unresolved}
                  for unit, inputs, unresolved in self._scan(self.units)]
-        return {**self.header(), "extensions": EXTENSIONS, "units": units}
+        return {**self.header(), "extensions": EXTENSIONS, "units": units,
+                "notes": list(self.settings.get("notes", []))}
 
     def header(self):
         return {

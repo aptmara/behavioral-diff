@@ -17,6 +17,36 @@ python -m behavioral_diff.adapters.cpp_clang extract --root DIR --settings FILE 
 {"compile_commands":"C:/path/compile_commands.json","resource_dir":"C:/.../lib/clang/18","system_includes":["C:/..."],"extra_args":["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]}
 ```
 
+準備に失敗した版は `{"error":"理由"}` だけを渡す。C++アダプタは理由を付けて異常終了し、理由はレポートの警告に出る。
+
+### C++の準備（prepare）
+
+```
+python -m behavioral_diff.adapters.cpp_clang.prepare --tree DIR --out DIR [--resource-dir DIR] [--cmake-arg X ...] [--target NAME ...] [--ignore-define NAME ...] [--toolset 14.44]
+```
+
+- 指定した版の MSVC の環境で `cmake`（Ninja、Release）の設定だけを行う。ビルド先は `<tree>/.behavioral-diff`。
+- `--out` に `compile_commands.json`（`arguments` の形）と `settings.json` を書く。失敗は終了値1。
+- cmake には `-DCMAKE_CXX_SCAN_FOR_MODULES=OFF` を利用者の引数より前に渡し、`@…modmap` の引数は落とす。子プロセスの環境から `GITHUB_ENV`、`GITHUB_PATH`、`GITHUB_OUTPUT`、`GITHUB_STATE`、`GITHUB_STEP_SUMMARY`、`GITHUB_TOKEN`、`GH_TOKEN`、`ACTIONS_*`、`BEHAVIORAL_DIFF_*` を除く。
+- settings の `notes`（文字列の一覧）は、解析していないものの説明。C++アダプタは plan の `notes` で返し、核は `not_analyzed` の警告にする。
+- 作業ツリー外のソース（`notes` に書く）、`.behavioral-diff/_deps/` 配下、`cmake_pch.*` は除く。ほかの生成ソースは残す。
+- `--target` は出力パスの `CMakeFiles/<target>.dir/` で選ぶ。指定の一部でも見つからなければ失敗（ci の変更前だけは `notes` にする）。残りが0件なら失敗。
+- CMake の PCH の指定は消し、生成ヘッダーの `/FI` は、その中の `#include` ごとの `/FI` に置き換える（順序は保ち、見つかるものは絶対パスにする）。plan は相対の `/FI` をビルド先、探索フォルダの順で探し、なければ `unresolved_inputs` に載せる。
+- `--ignore-define` のマクロの値は、文字列なら `"ignored"`、それ以外は `0` にする。
+- `--resource-dir` を省くと、インストール済みの `clang_tidy` パッケージから探す。
+
+### CI（ci）
+
+```
+python -m behavioral_diff.ci --base REV --head REV --out DIR --work DIR [--repo DIR] [--title T] [--repo-url URL] [--resource-dir DIR] [--cmake-arg X ...] [--target NAME ...] [--ignore-define NAME ...] [--toolset V] [--jobs N] [--summary-file FILE] [--keep]
+```
+
+- 省いた引数は環境変数 `BEHAVIORAL_DIFF_*`（複数の値は1行1個）から読む。`--summary-file` の既定は `GITHUB_STEP_SUMMARY`。
+- 変更前は base と head の merge-base。履歴の自動取得はせず、求まらなければ終了値2。
+- `<work>/before`、`<work>/after` に作業ツリーを作る。すでにあれば失敗。自分が作ったものだけを片付ける。
+- 準備に失敗した版は `error` の設定にして比較を続ける。終了値は compare と同じ。ただし変更後の準備に失敗した場合は、compare が0でも2にする。
+- `summary.md` をジョブ要約に追記する。約1,000,000バイトを超える分は行の切れ目で切り、切ったことを書く。
+
 ### plan の出力
 
 ```json
@@ -135,7 +165,7 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 - `configs`（最上位）: `{id, adapter, before, after}`。`functions.configs` の参照先。
 - `unresolved_accesses` の要素は、どちらの版にあるかを `side`（`before`・`after` の配列）で持つ。
 - `match`: same_signature、signature_changed、added、removed、ambiguous。added と removed では、ない側の `before`・`after`・`branches` の値を null にする。
-- `warnings.kind`: unit_failed、before_failed、unsupported_language、config_changed、outside_changed、unresolved_file、outside_unknown、input_unchecked、unit_one_sided、unclassified_changed。
+- `warnings.kind`: unit_failed、before_failed、unsupported_language、config_changed、outside_changed、unresolved_file、outside_unknown、input_unchecked、unit_one_sided、unclassified_changed、not_analyzed。
   - `outside_changed`: 関数外、または今の構成で無効な部分（C++の無効な `#if` 側など）の変更。追加・削除されたファイルは、ある側の `outside_shape` があれば出す。
   - `outside_unknown`: 新旧にパスがあるのに `outside_shape` が片方にしかなく、関数外を比較できない。解析の失敗を示したファイルには重ねない。
   - `input_unchecked`: 選んだ単位の `inputs` に、新旧で内容が違うか片方の版にしかないパスがあり、`files` にも他の警告にも現れない（Git の差分に出ない作業ツリーの変更、対象外の拡張子、生成ヘッダーなど）。内容が同じ改名は除く。件数が多くても種類ごとに1件にまとめる。`path` は1件のときだけ。

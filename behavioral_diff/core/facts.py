@@ -60,6 +60,7 @@ class Plan:
     extensions: list[str]
     configs: dict[str, Config]
     units: dict[str, Unit]
+    notes: list[str] = field(default_factory=list)  # 解析していないものの説明
 
 
 @dataclass
@@ -278,7 +279,8 @@ def parse_plan(data) -> Plan:
         if unit.config not in configs:
             raise FactsError(f"unit {unit.id}: 構成 {unit.config} がありません")
         _unique(units, unit.id, unit, "units")
-    return Plan(info, extensions, configs, units)
+    notes = [_str(n, "notes") for n in _list(data.get("notes", []), "notes", 200)]
+    return Plan(info, extensions, configs, units, notes)
 
 
 # --- extract --------------------------------------------------------------

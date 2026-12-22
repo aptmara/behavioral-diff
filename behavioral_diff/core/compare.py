@@ -228,6 +228,9 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
                  f"（変更後の解析成功 {len(after.ok)} / {len(after.ok | after.failed.keys())} 単位）", before.error)
         if after.error:
             warn("unit_failed", None, "変更後を解析できませんでした", after.error)
+        for side, label in ((before, "変更前"), (after, "変更後")):
+            for note in side.plan.notes if side.plan else ():
+                warn("not_analyzed", None, f"{label}に解析していないものがあり、変更の有無は分かりません", note)
         renames = _renames(before, after, changed_files)
         old_names = {new: old for old, new in renames.items()}
 

@@ -14,7 +14,8 @@ MATCH = {"added": ("new", "新規関数"), "removed": ("gone", "削除した関�
 WARNING = {"unit_failed": "解析できず", "before_failed": "変更前を解析できず", "unsupported_language": "未対応言語",
            "config_changed": "構成の変更", "outside_changed": "関数外・無効部分の変更", "unresolved_file": "対象を特定できず",
            "outside_unknown": "関数外を比較できず", "input_unchecked": "未確認の入力",
-           "unit_one_sided": "片方の版にだけある解析単位", "unclassified_changed": "分類できない変更"}
+           "unit_one_sided": "片方の版にだけある解析単位", "unclassified_changed": "分類できない変更",
+           "not_analyzed": "解析していないもの"}
 PATH_KINDS = {"condition", "loop", "switch", "case", "exit", "try"}
 
 

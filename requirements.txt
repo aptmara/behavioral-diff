@@ -1,0 +1,6 @@
+# Windows x64 の wheel で固定する。入れ方: pip install --require-hashes --only-binary=:all: -r requirements.txt
+libclang==18.1.1 \
+    --hash=sha256:4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb
+# Clang 18 の付属ヘッダー（clang_tidy/data/lib/clang/18）を得るためだけに使う
+clang-tidy==18.1.8 \
+    --hash=sha256:9ff353dfa56d2b1afa09df7feedbee95d381339656cee8d8d61b326630d1ff2b
