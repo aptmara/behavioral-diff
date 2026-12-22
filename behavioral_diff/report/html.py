@@ -4,17 +4,12 @@
 """
 from __future__ import annotations
 
-import re
-from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 
+from .behavior import groups, passed, when_text
 from .flowchart import views
-from .summary_md import TRUNCATED_NOTE, truncated_same
 
-KIND = {"condition": "条件", "loop": "繰り返し", "switch": "分岐", "case": "分岐先", "assign": "代入",
-        "call": "呼び出し", "declare": "宣言", "exit": "終了", "try": "例外処理", "other": "文"}
-OP = {"added": "追加", "removed": "削除", "changed": "変更"}
 MATCH = {"added": ("new", "新規関数"), "removed": ("gone", "削除した関数"), "ambiguous": ("mod", "対応が曖昧")}
 WARNING = {"unit_failed": "解析できず", "before_failed": "変更前を解析できず", "unsupported_language": "未対応言語",
            "config_changed": "構成の変更", "outside_changed": "関数外・無効部分の変更", "unresolved_file": "対象を特定できず",
@@ -72,18 +67,6 @@ def _with_labels(functions: list) -> list:
     return out
 
 
-def _diff_text(before: str, after: str) -> str:
-    """新旧の式。変わった部分だけを強調する。"""
-    a, b = (re.findall(r"\w+|\s+|.", t, re.S) for t in (before, after))
-    old, new = [], []
-    for op, i, j, k, m in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        left, right = e("".join(a[i:j])), e("".join(b[k:m]))
-        old.append(left if op == "equal" or not left else f"<mark>{left}</mark>")
-        new.append(right if op == "equal" or not right else f"<mark>{right}</mark>")
-    note = f' <span class="sub">{TRUNCATED_NOTE}</span>' if truncated_same(before, after) else ""
-    return f'<del>{"".join(old)}</del> <span aria-hidden="true">→</span> <ins>{"".join(new)}</ins>{note}'
-
-
 def _revision(cmp_: dict, side: str) -> str:
     sha, label = cmp_.get(side) or "", cmp_.get(side + "_label") or ""
     name = {"before": "変更前", "after": "変更後"}[side]
@@ -122,44 +105,46 @@ def _table(functions: list, unclassified: int = 0) -> str:
         if unclassified:
             return f'<p class="empty">分類できない変更のある関数が{unclassified}件あります。差の内容は表示できません。</p>'
         return '<p class="empty">解析できた範囲に、関数の変更はありません。</p>'
-    rows = []
-    for f in functions:
-        changes = f["changes"]
-        shown = "".join(f"<li>{_change_line(c)}</li>" for c in changes[:5])
-        more = f'<li class="sub">ほか{len(changes) - 5}件</li>' if len(changes) > 5 else ""
-        if not changes:
-            shown = f'<li>{e(_whole_change(f))}</li>'
-        rows.append(f'<tr><td><a href="#{e(f["id"])}">{_breakable(f["label"])}</a>{_badge(f)}'
-                    f'<div class="sub">{e(_place(f))}</div></td><td><ul class="plain">{shown}{more}</ul></td>'
-                    f"<td>{_evidence(f)}</td></tr>")
-    return ('<div class="scroll"><table class="diffs"><thead><tr><th>関数</th><th>変更前 → 変更後</th><th>確認の状態</th></tr></thead>'
-            f"<tbody>{''.join(rows)}</tbody></table></div>")
+    items = groups(functions)
+    guessed = any(row.raw for g in items for row in g.rows) or any(g.causes or g.values for g in items)
+    note = '<p class="note">条件ときっかけは、このPRで変わった代入や引数を、同じ名前でたどってまとめた推定です。</p>' if guessed else ""
+    return note + "".join(map(_group, items))
 
 
-def _whole_change(f: dict) -> str:
-    return {"added": "関数を追加", "removed": "関数を削除", "signature_changed": "引数や戻り値の型を変更"}.get(
-        f["match"], "関数を変更")
+def _say(text: str) -> str:
+    """`…` をコードとして表示する。"""
+    return "".join(code(part) if i % 2 else e(part) for i, part in enumerate(text.split("`")))
 
 
-def _change_line(c: dict) -> str:
-    kind, _, op = c["kind"].rpartition("_")
-    label = f'<span class="tag {op}">{KIND.get(kind, "文")}を{OP.get(op, op)}</span> '
-    if op == "changed":
-        return label + _diff_text(c["before"]["text"], c["after"]["text"])
-    side = c["after"] if op == "added" else c["before"]
-    n = c.get("descendants") or 0
-    notes = [f"{OP[op]}された処理 {n}件"] if n else []
-    if c.get("moved"):
-        notes.append(f'既存の処理 {c["moved"]}件{"を囲む" if op == "added" else "の囲みを外す"}')
-    inner = f' <span class="sub">{"、".join(notes)}</span>' if notes else ""
-    return f'{label}<code>{e(side["text"])}</code>{inner}'
+def _link(f: dict) -> str:
+    return f'<a href="#{e(f["id"])}">{_breakable(f["label"])}</a>'
 
 
-def _evidence(f: dict) -> str:
-    state = {"executed_diff": "実行差あり", "executed_match": "観測範囲で一致", "unstable": "不安定",
-             "static_only": "静的差分のみ", "unverified": "未確認"}.get(f["status"], f["status"])
-    extra = "未実行" if f["status"] == "static_only" else ""
-    return f'{e(state)}<div class="sub">{extra}</div>'
+def _group(g) -> str:
+    causes = "".join(f'<li>{_link(r.function)} で {_say(when_text(r.when))}、{"、".join(map(code, passed(r)))} を渡すようになった</li>' for r in g.causes)
+    if causes:
+        causes = f'<div class="cause"><b>きっかけ</b><ul>{causes}</ul></div>'
+    rows = ""
+    order = list(dict.fromkeys(r.function["id"] for r in g.rows))
+    for same in ([r for r in g.rows if r.function["id"] == key] for key in order):
+        f = same[0].function
+        raw = "、".join(dict.fromkeys(_say(r.raw) for r in same if r.raw))
+        raw = f'<div class="sub">コードでは {raw}</div>' if raw else ""
+        first = f'<th scope="rowgroup" rowspan="{len(same)}" title="{e(_place(f))}">{_link(f)}{_badge(f)}{raw}</th>'
+        for i, r in enumerate(same):
+            rows += (f'<tr>{first if not i else ""}<td class="was">{_acts(r.before)}</td>'
+                     f'<td class="now">{_acts(r.after)}</td></tr>')
+    values = "".join(f'<li>{code(r.node["after"]["text"])} <span class="sub">{_link(r.function)}</span></li>'
+                     for r in reversed(g.values))
+    if values:
+        values = f"<details><summary>条件の値が決まるところ（{len(g.values)}件）</summary><ul>{values}</ul></details>"
+    title = _say(when_text(g.when)) if g.when else "条件によらず変わる動き"
+    return (f'<section class="story"><h3>{title}</h3>{causes}<div class="scroll"><table class="diffs"><thead><tr><th>どこで</th>'
+            f"<th>変更前</th><th>変更後</th></tr></thead><tbody>{rows}</tbody></table></div>{values}</section>")
+
+
+def _acts(items: list) -> str:
+    return '<ul class="plain">' + "".join(f"<li>{_say(t)}</li>" for t in items) + "</ul>"
 
 
 def _place(f: dict) -> str:
@@ -411,7 +396,9 @@ h4 small{font-weight:400;color:var(--mute);margin-left:8px}.sub,.note,.shas,.emp
 .summary .warn dd{color:var(--chgt)}
 .warnings{margin:20px 0 0;background:var(--chg);border:1px solid var(--chgl);border-radius:6px;padding:10px 16px}.warnings summary{font-weight:650;cursor:pointer}.warnings ul{margin:8px 0 4px;padding-left:20px}
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}thead th{font-size:13px;color:var(--mute);font-weight:500}
-.diffs{background:var(--card);border:1px solid var(--line);min-width:720px}.diffs td:first-child{width:27%}.diffs td:last-child{width:120px}.diffs a{font-weight:600;overflow-wrap:anywhere}
+.story{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px 20px;margin:0 0 16px}.story h3{margin:0 0 8px;font-size:17px;line-height:1.6;overflow-wrap:anywhere}.story h3 code{background:var(--soft);padding:2px 6px;border-radius:4px}
+.cause{font-size:14px;margin:0 0 12px}.cause ul,.story details ul{margin:4px 0;padding-left:20px}.cause li{margin:4px 0}
+.diffs{min-width:460px;table-layout:fixed}.diffs th,.diffs td{overflow-wrap:anywhere}.diffs tr:last-child td{border-bottom:0}.diffs a{font-weight:600}.diffs th{font-weight:400}.diffs thead th:first-child{width:36%}.diffs .was{color:var(--mute)}.diffs .now{background:var(--soft)}
 .plain{list-style:none;margin:0;padding:0}.plain li+li{margin-top:6px}
 del{color:var(--delt);background:var(--del);text-decoration:none;padding:1px 4px;border-radius:3px}ins{color:var(--addt);background:var(--add);text-decoration:none;padding:1px 4px;border-radius:3px}
 mark{background:none;color:inherit;font-weight:700;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}del mark{text-decoration:line-through;text-decoration-thickness:2px}

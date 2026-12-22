@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .behavior import groups, passed, when_text
+from .flowchart import TRUNCATED_NOTE, truncated_same
+
 MAX_ROWS = 200
 MAX_CELL_CHANGES = 5
 MAX_DETAILS = 5
@@ -38,14 +41,6 @@ def escape(value) -> str:
 
 def _pre(value) -> str:
     return "".join(_ENTITIES.get(c, c) if c != "#" else c for c in _one_line(value))
-
-
-def truncated_same(before: str, after: str) -> bool:
-    """200 文字で省略したため、新旧が同じ表示になっているか。"""
-    return before == after and len(after) >= 200 and after.endswith("…")
-
-
-TRUNCATED_NOTE = "（省略された後半が異なります）"
 
 
 def _change_text(change: dict) -> str:
@@ -112,6 +107,31 @@ def _basis_cell(function: dict, adapter: dict) -> str:
     return "<br>".join(lines)
 
 
+def _say(text: str) -> str:
+    return "".join(f"<code>{_pre(t)}</code>" if i % 2 else escape(t) for i, t in enumerate(text.split("`")))
+
+
+def _behavior_lines(functions: list) -> list:
+    """「いつ・変更前・変更後」の表。"""
+    out = []
+    items = groups(functions)
+    for g in items[:MAX_DETAILS]:
+        out += ["", f"### {_say(when_text(g.when)) if g.when else '条件によらず変わる動き'}", ""]
+        out += [f"- きっかけ: {escape(r.function['short_name'])} で {_say(when_text(r.when))}、{_say('、'.join(f'`{c}`' for c in passed(r)))} を渡すようになった" for r in g.causes]
+        out += [""] if g.causes else []
+        out += ["| どこで | 変更前 | 変更後 |", "|---|---|---|"]
+        for r in g.rows[:MAX_ROWS]:
+            cells = ("<br>".join(map(_say, side)).replace("|", "&#124;") for side in (r.before, r.after))
+            out.append(f"| {escape(r.function['short_name'])} | {' | '.join(cells)} |")
+        if len(g.rows) > MAX_ROWS:
+            out += ["", f"ほか{len(g.rows) - MAX_ROWS}件"]
+    if len(items) > MAX_DETAILS:
+        out += ["", f"ほかの条件 {len(items) - MAX_DETAILS}件は index.html を参照してください。"]
+    if any(r.raw for g in items for r in g.rows) or any(g.causes for g in items):
+        out += ["", "条件ときっかけは、このPRで変わった代入や引数を、同じ名前でたどってまとめた推定です。"]
+    return out + [""]
+
+
 def _flow_lines(entries: list, depth: int, lines: list) -> None:
     for entry in entries:
         if len(lines) > MAX_FLOW_LINES:
@@ -155,7 +175,8 @@ def render_summary(report: dict) -> str:
     out += ["", f"比較: {escape(before)} → {escape(after)}", ""]
 
     if functions:
-        out += ["| 関数 | 変更前 → 変更後 | 根拠・未確認事項 |", "|---|---|---|"]
+        out += _behavior_lines(functions)
+        out += ["### 関数ごとの変更", "", "| 関数 | 変更前 → 変更後 | 根拠・未確認事項 |", "|---|---|---|"]
         for function in functions[:MAX_ROWS]:
             out.append(f"| {escape(function['short_name'])} | {_change_cell(function)} | "
                        f"{_basis_cell(function, adapters.get(function['adapter'], {}))} |")

@@ -11,11 +11,17 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from html import escape
 
-from .summary_md import TRUNCATED_NOTE, truncated_same
-
 OP = {"added": "追加", "removed": "削除", "changed": "変更"}
 CHAR, LINE, HEAD, GAP = 7.5, 17, 18, 28
 BOX, DIAMOND = 236, 244
+
+
+def truncated_same(before: str, after: str) -> bool:
+    """200 文字で省略したため、新旧が同じ表示になっているか。"""
+    return before == after and len(after) >= 200 and after.endswith("…")
+
+
+TRUNCATED_NOTE = "（省略された後半が異なります）"
 
 
 @dataclass
