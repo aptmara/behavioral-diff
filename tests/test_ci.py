@@ -423,3 +423,35 @@ def test_end_to_end_generated_files_and_modules(tmp_path):
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert sorted(f["short_name"] for f in report["functions"]) == ["A", "G"], report["warnings"]
     assert report["summary"]["units_ok"] == report["summary"]["units_total"] == 2
+
+
+@pytest.mark.parametrize("header", ["DirectXMath.h", "DirectXCollision.h", "DirectXPackedVector.h"])
+def test_end_to_end_msvc_only_code(tmp_path, header):
+    """MSVC だけで通る書き方。XMVECTOR のメンバーと演算子、関数の __cpuid、Clang にしかない cpuid.h。"""
+    reason = toolchain_missing()
+    if reason:
+        pytest.skip(reason)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    for limit in ("1", "2"):
+        write_files(repo, {
+            "CMakeLists.txt": "cmake_minimum_required(VERSION 3.20)\nproject(demo CXX)\nset(CMAKE_CXX_STANDARD 20)\n"
+                              "add_library(demo STATIC a.cpp b.cpp)\n"
+                              f"target_precompile_headers(demo PRIVATE <{header}>)\n",
+            "a.cpp": "#include <DirectXMath.h>\n#include <intrin.h>\n#include <vector>\nusing namespace DirectX;\n"
+                     "float A(XMVECTOR a, XMVECTOR b) {\n    int regs[4];\n    __cpuid(regs, 0);\n"
+                     "    XMVECTOR c = -a + b * 2.0f;\n"
+                     f"    if (c.m128_f32[0] > {limit}.0f) return c.m128_f32[1];\n    return 0.0f;\n}}\n"
+                     "#ifndef __clang__\n#error 標準ライブラリに必要なので、外したままにしない\n#endif\n",
+            "b.cpp": "#include <cpuid.h>\nint B() { return 1; }\n",
+        })
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", limit)
+    out = tmp_path / "out"
+    assert ci.main(["--repo", str(repo), "--base", "HEAD~1", "--head", "HEAD", "--out", str(out),
+                    "--work", str(tmp_path / "work"), "--summary-file", str(tmp_path / "summary.md")]) == 0
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["warnings"] == [], report["warnings"]
+    assert [f["short_name"] for f in report["functions"]] == ["A"]
+    assert report["config_changes"] == []

@@ -21,7 +21,9 @@ from .project import DIR_OPTIONS, INCLUDE_RE, Paths, split_command
 # 作業ツリーの中に置く。新旧のパスが <root> にそろい、構成の差に見えないようにするため
 BUILD_DIR = ".behavioral-diff"
 DEFAULT_TOOLSET = "14.44"
-EXTRA_ARGS = ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
+# -nobuiltininc: __m128 などの型と __cpuid などの関数を、実際のビルドと同じ MSVC のヘッダーから読む
+EXTRA_ARGS = ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-nobuiltininc"]
+MSVC_HEADERS = str(Path(__file__).resolve().parent / "msvc_headers")  # システムのヘッダーの差し替え
 PCH_SOURCES = ("cmake_pch.cxx", "cmake_pch.c")
 PCH_HEADERS = ("cmake_pch.hxx", "cmake_pch.h")
 PCH_OPTIONS = ("/Yu", "-Yu", "/Yc", "-Yc", "/Fp", "-Fp")
@@ -245,9 +247,10 @@ def prepare(tree, out, resource_dir=None, cmake_args=(), targets=(), ignore_defi
     env = msvc_environment(toolset)
     database = configure(tree, env, cmake_args)
     system = list(dict.fromkeys(os.path.normpath(i) for i in env["INCLUDE"].split(";") if i))
-    # Clang の付属ヘッダーは、システムのヘッダーより先に探す
+    # Clang の付属ヘッダーは、MSVC にないもの（cpuid.h など）のために最後に探す
+    system = [MSVC_HEADERS, *system, os.path.join(resource_dir, "include")]
     entries, notes = convert(json.loads(database.read_text(encoding="utf-8-sig")), tree, targets, ignore_defines,
-                             [os.path.join(resource_dir, "include"), *system], require_targets)
+                             system, require_targets)
     for note in notes:
         print(f"[警告] {tree.name}: {note}", file=sys.stderr, flush=True)
     out.mkdir(parents=True, exist_ok=True)

@@ -14,7 +14,7 @@ python -m behavioral_diff.adapters.cpp_clang extract --root DIR --settings FILE 
 `--settings` はアダプタ固有の設定JSON。核は中身を解釈しない。C++アダプタでは次を使う。
 
 ```json
-{"compile_commands":"C:/path/compile_commands.json","resource_dir":"C:/.../lib/clang/18","system_includes":["C:/..."],"extra_args":["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]}
+{"compile_commands":"C:/path/compile_commands.json","resource_dir":"C:/.../lib/clang/18","system_includes":["C:/..."],"extra_args":["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH","-nobuiltininc"]}
 ```
 
 準備に失敗した版は `{"error":"理由"}` だけを渡す。C++アダプタは理由を付けて異常終了し、理由はレポートの警告に出る。
@@ -34,6 +34,7 @@ python -m behavioral_diff.adapters.cpp_clang.prepare --tree DIR --out DIR [--res
 - CMake の PCH の指定は消し、生成ヘッダーの `/FI` は、その中の `#include` ごとの `/FI` に置き換える（順序は保ち、見つかるものは絶対パスにする）。plan は相対の `/FI` をビルド先、探索フォルダの順で探し、なければ `unresolved_inputs` に載せる。
 - `--ignore-define` のマクロの値は、文字列なら `"ignored"`、それ以外は `0` にする。
 - `--resource-dir` を省くと、インストール済みの `clang_tidy` パッケージから探す。
+- ヘッダーは、差し替え（`adapters/cpp_clang/msvc_headers`）、MSVC と Windows SDK、Clang の付属ヘッダーの順に探す（`-nobuiltininc`）。`__m128` の型や `__cpuid` の形を、実際のビルドと同じにするため。差し替えは DirectXMath だけで、読む間だけ `__clang__` を外し、MSVC でだけ定義される `XMVECTOR` の演算子を使えるようにする。
 
 ### CI（ci）
 
