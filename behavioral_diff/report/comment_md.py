@@ -1,0 +1,225 @@
+"""PR コメントの本文。report は PR のコードが動いた後の成果物なので、文字列はすべて切ってからエスケープする。
+
+題名と repo_url は使わない。run_url は呼び出し側が作る信頼できる値だけを渡す。
+"""
+
+from __future__ import annotations
+
+import re
+
+from .behavior import groups, passed, when_text
+from .summary_md import empty_text, escape, has_missing
+
+MARKER = "<!-- behavioral-diff -->"
+MAX_LENGTH = 60_000  # GitHub の上限は 65,536 文字
+MAX_OPEN = 3
+MAX_ROWS = 10
+MAX_CAUSES = 10
+MAX_VALUES = 5
+MAX_LISTED = 30
+MAX_LIST_LENGTH = 8_000
+MAX_UNITS = 5
+ONE_SIDED = (("added", "新規関数", "after"), ("removed", "削除した関数", "before"))
+MAX_TEXT = 300
+MAX_UNCHECKED = 20
+MAX_UNCHECKED_TEXT = 120
+MAX_UNCHECKED_LENGTH = 15_000
+SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _text(value, limit: int = MAX_TEXT) -> str:
+    text = " ".join(str(value).split())
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    # www. の自動リンクと GH-番号 の参照も防ぐ。バックスラッシュや実体参照は <code> の中でも解釈される
+    text = re.sub(r"(?i)(www)\.", r"\1&#46;", escape(text))
+    return re.sub(r"(?i)(gh-)(?=\d)", "\\1\u200b", text)
+
+
+def _say(text: str) -> str:
+    return "".join(f"<code>{_text(t)}</code>" if i % 2 else _text(t) for i, t in enumerate(text.split("`")))
+
+
+def _value(row) -> str:
+    """条件の値を決める変更の1行。"""
+    n = row.node
+    texts = [n[side]["text"] for side in ("before", "after") if n[side]]
+    return f"- {_text(row.function['short_name'])}: {' → '.join(f'<code>{_text(t)}</code>' for t in texts)}"
+
+
+def _block(group) -> list:
+    """1つの条件の見出しと表。"""
+    out = [f"#### {_say(when_text(group.when)) if group.when else '条件によらず変わる動き'}", ""]
+    out += [f"- きっかけ: {_text(r.function['short_name'])} で {_say(when_text(r.when))}、"
+            f"{_say('、'.join(f'`{c}`' for c in passed(r)))} を渡すようになった" for r in group.causes[:MAX_CAUSES]]
+    if len(group.causes) > MAX_CAUSES:
+        out.append(f"- きっかけはほか{len(group.causes) - MAX_CAUSES}件")
+    out += [""] if group.causes else []
+    values = list(dict.fromkeys(map(_value, reversed(group.values))))
+    if values:
+        out += ["条件の値が決まるところ", "", *values[:MAX_VALUES]]
+        if len(values) > MAX_VALUES:
+            out.append(f"- ほか{len(values) - MAX_VALUES}件")
+        out.append("")
+    out += ["| どこで | 変更前 | 変更後 |", "|---|---|---|"]
+    for row in group.rows[:MAX_ROWS]:
+        cells = " | ".join("<br>".join(map(_say, side)) for side in (row.before, row.after))
+        out.append(f"| {_text(row.function['short_name'])} | {cells} |")
+    if len(group.rows) > MAX_ROWS:
+        out += ["", f"ほか{len(group.rows) - MAX_ROWS}件"]
+    return out + [""]
+
+
+def _length(lines: list) -> int:
+    return sum(len(line) + 1 for line in lines)
+
+
+def _one_sided(function: dict) -> bool:
+    return function["match"] in ("added", "removed")
+
+
+def _behavior(functions: list, room: int) -> list:
+    items = groups(functions)  # きっかけや条件の値は、新規の関数からもたどる
+    for group in items:  # 新規と削除の行は条件を持たないので、条件のある組の行は残る
+        group.rows = [r for r in group.rows if not _one_sided(r.function)]
+    items = [g for g in items if g.rows]
+    if not items:
+        return ["表にまとめられる動きはありません。詳しいレポートを確認してください。", ""]
+    room -= 600  # 見出し、折りたたみ、注記の分
+    shown, folded, dropped, estimated = [], [], 0, False
+    for group in items:
+        block = _block(group)
+        if _length(block) > room:  # 条件のまとまり単位で落とす
+            dropped += 1
+            continue
+        room -= _length(block)
+        (shown if len(shown) < MAX_OPEN else folded).append(block)
+        estimated = estimated or bool(group.causes or group.values) or any(r.raw for r in group.rows)
+    out = ["### 動作差分", ""] + [line for block in shown for line in block]
+    if folded:
+        out += ["<details>", f"<summary>ほかの条件 {len(folded)}件</summary>", ""]
+        out += [line for block in folded for line in block]
+        out += ["</details>", ""]
+    if dropped:
+        out += [f"長さの都合で、条件 {dropped}件を省略しています。詳しいレポートを確認してください。", ""]
+    if estimated:
+        out += ["条件ときっかけは、このPRで変わった代入や引数を、同じ名前でたどってまとめた推定です。", ""]
+    return out
+
+
+def _listed(functions: list) -> list:
+    """新規関数と削除した関数は、名前とパスだけを並べる。"""
+    out: list = []
+    for match, title, side in ONE_SIDED:
+        found = [f for f in functions if f["match"] == match]
+        if not found:
+            continue
+        rows: list = []
+        used = 0
+        for function in found[:MAX_LISTED]:
+            path = (function.get(side) or {}).get("path", "")
+            row = f"- {_text(function['short_name'], MAX_UNCHECKED_TEXT)}（{_text(path, MAX_UNCHECKED_TEXT)}）"
+            if used + len(row) > MAX_LIST_LENGTH:
+                break
+            used += len(row) + 1
+            rows.append(row)
+        out += ["<details>", f"<summary>{title} {len(found)}件</summary>", "", *rows]
+        if len(found) > len(rows):
+            out += ["", f"ほか{len(found) - len(rows)}件"]
+        out += ["", "</details>", ""]
+    return out
+
+
+def _unchanged_text(report: dict) -> str:
+    """変更した関数がなく、新規か削除だけのとき。"""
+    numbers = "、".join(f"{title} {count}件" for match, title, _ in ONE_SIDED
+                        if (count := sum(f["match"] == match for f in report["functions"])))
+    unclassified = int(report["summary"].get("unclassified", 0))
+    if unclassified:
+        return f"表に出せる既存の関数の変更はありません（分類できない変更 {unclassified}関数があります）。{numbers}"
+    scope = "解析できた範囲では、" if has_missing(report) else ""
+    return f"{scope}既存の関数に変更はありません。{numbers}"
+
+
+def _unchecked(warnings: list) -> list:
+    if not warnings:
+        return []
+    rows: list = []
+    used = 0
+    for warning in warnings[:MAX_UNCHECKED]:
+        cells = (_text(warning.get(k) or "", MAX_UNCHECKED_TEXT) for k in ("message", "path", "detail"))
+        row = f"| {' | '.join(cells)} |"
+        if used + len(row) > MAX_UNCHECKED_LENGTH:
+            break
+        used += len(row) + 1
+        rows.append(row)
+    out = ["<details>", "<summary>未確認の範囲の一覧</summary>", "", "| 種類 | パス | 理由 |", "|---|---|---|", *rows]
+    if len(warnings) > len(rows):
+        out += ["", f"ほか{len(warnings) - len(rows)}件"]
+    return out + ["", "</details>", ""]
+
+
+def _footer(run_url: str, commits: str) -> list:
+    return [f"[詳しいレポート（フローチャート・変更マップ）]({run_url})", "",
+            f"コードは実行していません。{commits}"]
+
+
+def _join(lines: list) -> str:
+    text = "\n".join(lines) + "\n"
+    return text.encode("utf-8", "replace").decode("utf-8")  # 対になっていないサロゲートは送れない
+
+
+def _head(report: dict) -> list:
+    """目印、件数、未確認の範囲と構成の変化。"""
+    summary = report["summary"]
+    count = {key: int(summary.get(key, 0)) for key in (
+        "changed", "added", "removed", "unclassified", "units_ok", "units_total", "units_failed", "unsupported_files")}
+    hidden = f" ｜ 分類できない変更 {count['unclassified']}関数" if count["unclassified"] else ""
+
+    head = [MARKER, "## Behavioral Diff", "",
+            f"**変更した関数 {count['changed']} ｜ 新規関数 {count['added']} ｜ 削除した関数 {count['removed']}**"
+            f"{hidden} ｜ 解析できた単位 {count['units_ok']} / {count['units_total']}", ""]
+    warnings = [w for w in report["warnings"] if w["kind"] != "config_changed"]
+    if has_missing(report):
+        number = len(warnings) or count["units_failed"] + count["unsupported_files"]
+        head += [f"> **未確認の範囲 {number}件。この範囲については、差分の有無を判断できません。**", ""]
+    if len(warnings) < len(report["warnings"]):
+        units = list(dict.fromkeys(u for c in report.get("config_changes", []) for u in c["units"]))
+        names = ", ".join(_text(u, MAX_UNCHECKED_TEXT) for u in units[:MAX_UNITS])
+        more = " ほか" if len(units) > MAX_UNITS else ""
+        affected = f"（影響する解析単位 {len(units)}件: {names}{more}）" if units else ""
+        head += [f"コンパイル条件などの構成が変わりました{affected}", ""]
+    return head
+
+
+def _comparison(report: dict, run_url: str) -> list:
+    comparison = report["comparison"]
+    shas = [str(comparison.get(side, "")) for side in ("before", "after")]
+    commits = f"比較: `{shas[0][:7]}` → `{shas[1][:7]}`" if all(map(SHA.fullmatch, shas)) else ""
+    return _footer(run_url, commits)
+
+
+def render_comment(report: dict, run_url: str) -> str:
+    functions = report["functions"]
+    head = _head(report)
+    footer = _comparison(report, run_url)
+    listed = _listed(functions)
+    unchecked = _unchecked([w for w in report["warnings"] if w["kind"] != "config_changed"])
+    if not functions:
+        body = [empty_text(report), ""]
+    elif all(map(_one_sided, functions)):
+        body = [_unchanged_text(report), ""]
+    else:
+        body = _behavior(functions, MAX_LENGTH - _length(head + listed + unchecked + footer))
+    return _join(head + body + listed + unchecked + footer)
+
+
+def render_too_large(report: dict, run_url: str) -> str:
+    """描画しきれない大きさのとき。件数とリンクだけにする。"""
+    return _join(_head(report) + ["**変更が大きすぎてコメントには表示できません。**", ""] + _comparison(report, run_url))
+
+
+def render_notice(message: str, run_url: str, head_sha: str) -> str:
+    """結果を出せないときの短いコメント。message は固定の文だけを渡す。"""
+    commit = f"対象: `{head_sha[:7]}`" if SHA.fullmatch(head_sha) else ""
+    return _join([MARKER, "## Behavioral Diff", "", f"**{message}**", "", f"[実行ログ]({run_url})", "", commit])

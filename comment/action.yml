@@ -1,0 +1,24 @@
+name: Behavioral Diff Comment
+description: Behavioral Diff の結果を PR のコメントに出す（workflow_run で使う）
+
+inputs:
+  artifact-name:
+    description: 解析の実行が保存した成果物の名前
+    default: behavioral-diff
+  token:
+    description: pull-requests の書き込みと actions の読み取りができるトークン
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    # ubuntu のランナーにある python3 と標準ライブラリだけで動かす。-I で cwd や PYTHON* からの import を避ける
+    - name: コメントを投稿
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        BD_ROOT: ${{ github.action_path }}/..
+        BEHAVIORAL_DIFF_ARTIFACT: ${{ inputs.artifact-name }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: |
+        python3 -I -X utf8 -c 'import os, runpy, sys; sys.path.insert(0, os.path.abspath(os.environ["BD_ROOT"])); runpy.run_module("behavioral_diff.comment", run_name="__main__")'

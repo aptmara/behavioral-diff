@@ -47,6 +47,20 @@ python -m behavioral_diff.ci --base REV --head REV --out DIR --work DIR [--repo 
 - 準備に失敗した版は `error` の設定にして比較を続ける。終了値は compare と同じ。ただし変更後の準備に失敗した場合は、compare が0でも2にする。
 - `summary.md` をジョブ要約に追記する。約1,000,000バイトを超える分は行の切れ目で切り、切ったことを書く。
 
+### PR コメント（comment）
+
+```
+python -m behavioral_diff.comment
+```
+
+- `comment/action.yml` から `workflow_run` で呼ぶ。標準ライブラリだけを使い、言語アダプタを読み込まない。
+- 入力は環境変数 `GITHUB_EVENT_PATH`、`GITHUB_TOKEN`、`GITHUB_API_URL`、`GITHUB_REPOSITORY`、`GITHUB_SERVER_URL`、`BEHAVIORAL_DIFF_ARTIFACT`（成果物名）。
+- PR 番号は API で求める。成果物の `report.json` は `comparison.after` が `head_sha` と一致し、型と大きさ（zip 50MB、展開後 100MB）が規定内の場合だけ使う。題名と `repo_url` は使わない。
+- 同じブランチの PR が複数あるとき、取り消し・時間切れのときは、結果を出さず短い通知にする。`skipped`、`action_required`、`neutral`、`stale` は何もしない。
+- 関数が2,000件、flow の節が200,000件を超える場合は、件数とリンクだけにする。
+- コメントは、先頭が `<!-- behavioral-diff -->` で `github-actions[bot]` が書いた最後のものを更新する。本文は60,000文字以内。
+- 終了値は `0`（投稿、または何もしない）、`1`（権限不足や API の失敗）。
+
 ### plan の出力
 
 ```json

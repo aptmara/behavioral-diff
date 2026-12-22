@@ -11,7 +11,10 @@ from dataclasses import dataclass, field
 from .flowchart import TRUNCATED_NOTE, _moved_later, _size, _text, truncated_same
 
 MAX_ITEMS = 6
+MAX_NEGATIVES = 2  # これより多い「でないとき」は件数にまとめる
+SAME_TEXT = "書かれた文は同じ（使っているマクロや型、関数の宣言が違う）"
 NAME = re.compile(r"^(?:\w+(?:\.|->|::))*(\w+)$")
+DECLARED = re.compile(r"^(?:const\s+)?[\w:<>,\s]+?[\s*&]+(\w+) = (?!=)")
 CONSTANT = re.compile(r"\w+::\w+(?!\s*[(<:\w])")
 
 
@@ -36,44 +39,94 @@ class Group:
 def groups(functions: list) -> list[Group]:
     rows = [row for f in functions for row in _function_rows(f)]
     definitions = _definitions(rows)
-    used, found = set(), {}
+    order = {name: i for i, name in enumerate(definitions)}
+    constant_rows, argument_rows = _indexes(rows)
+    used, found, seen = set(), {}, {}
     for row in rows:
         when, path = _resolve(row.when, definitions)
         if when != row.when:
             row.raw = when_text(row.when)
         group = found.setdefault(when, Group(when))
         group.rows.append(row)
-        group.values += [d for d in path if d not in group.values]
-    for group in found.values():
+        _extend(group.values, seen.setdefault(when, {}), path)
+    for when, group in found.items():
         if not group.when:
             continue
         texts = " ".join(t for t, _ in group.when)
         names = set(re.findall(r"\w+", texts))
-        for name, items in definitions.items():  # 条件に残った名前の値を決める代入
-            if name in names:
-                group.values += [d for d in items if d not in group.values]
-        constants = set(CONSTANT.findall(texts))
-        for row in rows:
-            n = row.node
-            if n and n["kind"] == "call" and n["op"] in ("added", "changed") and row not in group.rows:
-                if constants & set(passed(row)):
-                    group.causes.append(row)
+        values = seen.setdefault(when, {})
+        for name in sorted(names & order.keys(), key=order.get):  # 条件に残った名前の値を決める代入
+            _extend(group.values, values, definitions[name])
+        own: dict = {}
+        _extend([], own, group.rows)
+        for i in sorted({i for c in set(CONSTANT.findall(texts)) for i in constant_rows.get(c, ())}):
+            if not _has(own, rows[i]):
+                group.causes.append(rows[i])
+        causes: dict = {}
+        _extend([], causes, group.causes)
         known = {_defines(d.node)[0] for d in group.values}
-        for row in rows:  # 条件の値を引数として渡すだけの変更
-            n = row.node
-            if n and n["kind"] == "call" and n["op"] == "changed" and n["before"] and row not in group.causes:
-                if _name(n["before"]["text"]) == _name(n["after"]["text"]):
-                    old, new = (re.findall(r"\w+", n[s]["text"]) for s in ("before", "after"))
-                    gained = set(new) - set(old)
-                    if gained and gained <= known and [w for w in new if w not in gained] == old:
-                        group.values.append(row)
+        # 条件の値を引数として渡すだけの変更
+        matched = {i: gained for name in known for i, gained in argument_rows.get(name, ())}
+        for i, gained in sorted(matched.items()):
+            if gained <= known and not _has(causes, rows[i]):
+                group.values.append(rows[i])
         used.update(id(r) for r in group.causes + group.values)
     out = []
     for group in found.values():
-        group.rows = [r for r in group.rows if id(r) not in used]
+        group.rows = _unique([r for r in group.rows if id(r) not in used])
         if group.rows:
             out.append(group)
-    return sorted(out, key=lambda g: (not g.when, not g.causes))
+    # 変数を取得できたかだけの条件は、読む優先度が低いので後にする
+    return sorted(out, key=lambda g: (bool(g.when) and all(DECLARED.match(t) for t, _ in g.when), not g.when, not g.causes))
+
+
+def _indexes(rows: list) -> tuple[dict, dict]:
+    """条件ごとに全部の行を調べずに済むように、呼び出しの行を定数と増えた引数の名前で引けるようにする。"""
+    constants: dict = {}
+    arguments: dict = {}
+    for i, row in enumerate(rows):
+        n = row.node
+        if not n or n["kind"] != "call" or n["op"] not in ("added", "changed"):
+            continue
+        for constant in passed(row):
+            constants.setdefault(constant, []).append(i)
+        if n["op"] == "changed" and n["before"] and _name(n["before"]["text"]) == _name(n["after"]["text"]):
+            old, new = (re.findall(r"\w+", n[s]["text"]) for s in ("before", "after"))
+            gained = set(new) - set(old)
+            if gained and [w for w in new if w not in gained] == old:
+                for name in gained:
+                    arguments.setdefault(name, []).append((i, gained))
+    return constants, arguments
+
+
+def _key(r: Row) -> tuple:
+    n = r.node or {}
+    lines = tuple((n.get(s) or {}).get("line") for s in ("before", "after"))
+    return (id(r.function), r.when, tuple(r.before), tuple(r.after), lines)
+
+
+def _has(seen: dict, row: Row) -> bool:
+    return row in seen.get(_key(row), ())
+
+
+def _extend(target: list, seen: dict, rows: list) -> None:
+    """すでにある行と同じ内容でなければ足す。一度に渡した中の重複は残す。"""
+    fresh = [row for row in rows if not _has(seen, row)]
+    for row in fresh:
+        seen.setdefault(_key(row), []).append(row)
+    target += fresh
+
+
+def _unique(rows: list) -> list:
+    """同じ関数の同じ文の行は1つにする。短くした表示が同じでも、元のコードが違えば残す。"""
+    seen, out = set(), []
+    for r in rows:
+        code = tuple((r.node[s] or {}).get("text") for s in ("before", "after")) if r.node else ()
+        key = (r.function["id"], r.raw, tuple(r.before), tuple(r.after), code)
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
 
 
 def passed(row: Row) -> list:
@@ -86,9 +139,19 @@ def passed(row: Row) -> list:
 def when_text(when: tuple) -> str:
     if not when:
         return "条件によらず"
+    denied = [i for i, (_, form) in enumerate(when) if form == "% でないとき"]
+    hidden = set(denied) if len(denied) > MAX_NEGATIVES and len(denied) < len(when) else set()
     parts = []
-    for text, form in when:
-        parts.append(form.replace("%", f"`{_flat(text)}`"))
+    for i, (text, form) in enumerate(when):
+        if i in hidden:
+            continue
+        name = DECLARED.match(text)
+        if name:  # if (auto* x = …) の形
+            text, form = name.group(1), {"% のとき": f"% が有効なとき（`{_flat(text[name.end():])}`）",
+                                         "% でないとき": f"% が無効なとき（`{_flat(text[name.end():])}`）"}.get(form, form)
+        parts.append(form.replace("%", f"`{_flat(text)}`", 1))
+    if hidden:
+        parts.append(f"ほかの{len(hidden)}個の条件に当てはまらないとき")
     return "、かつ ".join(parts)
 
 
@@ -121,11 +184,17 @@ def _from_changes(f: dict) -> list[Row]:
 def _walk(f: dict, nodes: list, when: tuple, rest: int | None) -> list[Row]:
     rows = []
     nodes = _pair_wrapped(nodes)
-    for i, n in enumerate(nodes):
+    left = sum(map(_size, nodes))  # n より後にある処理の数
+    gone = []  # n より前にある、削除された囲み
+    for n in nodes:
         op = n["op"]
+        left -= _size(n)
+        earlier = len(gone)
+        if op == "removed" and n.get("children"):
+            gone.append(n)
         if op == "fold" or n.get("skip"):
             continue
-        after = None if rest is None or _moved_later(nodes[:i], n) else rest + sum(map(_size, nodes[i + 1:]))
+        after = None if rest is None or _moved_later(gone[:earlier], n) else rest + left
         kids = n.get("children") or []
         lambdas = [k for k in kids if k.get("slot") == "lambda"]
         kids = [k for k in kids if k.get("slot") != "lambda"]
@@ -206,6 +275,8 @@ def _changed(f: dict, n: dict, when: tuple) -> Row:
         does = _actions([k for k in n.get("children") or [] if k.get("slot") not in ("else", "lambda")], "after")
         target = "、".join(does[:3]) if does else "中の処理へ進む"
         return Row(f, when, [f"`{old}` のとき、{target}"], [f"`{new}` のとき、{target}"], node=n)
+    if " ".join(old.split()) == " ".join(new.split()):
+        return Row(f, when, [f"`{_flat(old)}`"], [SAME_TEXT], node=n)
     left, right = _split(old), _split(new)
     if n["kind"] in ("assign", "declare") and left and right and left[0] == right[0]:
         if left[2] in ("true", "false") and re.search(r"[=!<>]=|&&|\|\||[<>!]", right[2]):
@@ -263,8 +334,24 @@ def _does(n: dict) -> str:
 def _short(n: dict) -> str:
     """呼び出しは引数を省いて名前だけにする。全文は処理の流れの図にある。"""
     text = _text(n)
-    match = re.match(r"^((?:\w+(?:\.|->|::))*\w+)\(", text)
-    return f"`{match.group(1) if match else _flat(text)}`"
+    if not re.match(r"^(?:\w+(?:\.|->|::))*\w+\(", text):
+        return f"`{_flat(text)}`"
+    out, depth, quote, skip = [], 0, "", False
+    for c in text:
+        if quote:  # 文字列の中のかっこは数えない
+            quote = "" if c == quote and not skip else quote
+            skip = c == "\\" and not skip
+            continue
+        if c in "\"'" and depth:
+            quote, skip = c, False
+        elif c == "(":
+            out += ["()"] if not depth else []
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif not depth:
+            out.append(c)
+    return f"`{_flat(''.join(out).removesuffix('()'))}`"
 
 
 def _name(text: str) -> str:

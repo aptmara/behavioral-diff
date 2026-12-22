@@ -39,6 +39,22 @@ def escape(value) -> str:
     return "".join(result).replace("://", "&#58;//")  # URL の自動リンクを防ぐ
 
 
+def has_missing(report: dict) -> bool:
+    """解析できていない範囲があるか。コンパイル条件の変更だけの警告は数えない。"""
+    summary = report["summary"]
+    return bool(summary["units_failed"] or summary["unsupported_files"]
+                or any(w["kind"] != "config_changed" for w in report["warnings"]))
+
+
+def empty_text(report: dict) -> str:
+    """関数の変化が1件もないときの文。"""
+    if has_missing(report):
+        return "解析できた範囲で表示できる関数の変化はありません。欠落があるため、差分なしとは判断できません。"
+    if report["summary"]["units_total"]:
+        return "解析した範囲の構造差分は 0件です。"
+    return "解析対象の変更はありません（対象なし）。"
+
+
 def _pre(value) -> str:
     return "".join(_ENTITIES.get(c, c) if c != "#" else c for c in _one_line(value))
 
@@ -157,8 +173,7 @@ def render_summary(report: dict) -> str:
     comparison = report["comparison"]
     functions = report["functions"]
     adapters = {a["name"]: a for a in report["adapters"]}
-    missing = summary["units_failed"] or summary["unsupported_files"] or any(
-        w["kind"] != "config_changed" for w in report["warnings"])
+    missing = has_missing(report)
     unclassified = summary.get("unclassified", 0)
     hidden = f" ｜ 分類できない変更 {unclassified}関数" if unclassified else ""
 
@@ -182,12 +197,8 @@ def render_summary(report: dict) -> str:
                        f"{_basis_cell(function, adapters.get(function['adapter'], {}))} |")
         if len(functions) > MAX_ROWS:
             out += ["", f"ほか {len(functions) - MAX_ROWS}件の関数は report.json を参照してください。"]
-    elif missing:
-        out.append("解析できた範囲で表示できる関数の変化はありません。欠落があるため、差分なしとは判断できません。")
-    elif summary["units_total"]:
-        out.append("解析した範囲の構造差分は 0件です。")
     else:
-        out.append("解析対象の変更はありません（対象なし）。")
+        out.append(empty_text(report))
 
     for function in functions[:MAX_DETAILS]:
         if not function["flow"]:

@@ -324,8 +324,9 @@ def test_truncate_summary():
     assert table.endswith("| 行の内容 |\n\n" + ci.TRUNCATED + "\n")
 
 
-def test_action_yml_has_no_expressions_in_run_and_pins_actions():
-    lines = (REPO / "action.yml").read_text(encoding="utf-8").splitlines()
+@pytest.mark.parametrize("path", ["action.yml", "comment/action.yml"])
+def test_action_yml_has_no_expressions_in_run_and_pins_actions(path):
+    lines = (REPO / path).read_text(encoding="utf-8").splitlines()
     block = None  # run: | の字下げ
     for line in lines:
         indent = len(line) - len(line.lstrip())
@@ -339,8 +340,9 @@ def test_action_yml_has_no_expressions_in_run_and_pins_actions():
             if found[2].strip().startswith(("|", ">")):
                 block = line.index("run:")
     uses = [m[1] for m in (re.search(r"\buses:\s*(\S+)", line) for line in lines) if m]
-    assert any("format('{0}^1', github.sha)" in line for line in lines)
-    assert uses and all(re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u) for u in uses), uses
+    assert all(re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u) for u in uses), uses
+    if path == "action.yml":
+        assert uses and any("format('{0}^1', github.sha)" in line for line in lines)
 
 
 # ---- cmake と MSVC を使う通し

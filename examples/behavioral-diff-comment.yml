@@ -1,0 +1,25 @@
+# 利用側のリポジトリの .github/workflows/ に、behavioral-diff.yml と一緒に置く例
+name: Behavioral Diff Comment
+
+# workflow_run は、このファイルが既定ブランチにないと動かない
+on:
+  workflow_run:
+    workflows: ["Behavioral Diff"]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+# 同じ PR への投稿が重ならないようにする
+concurrency:
+  group: behavioral-diff-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # PR のコードは checkout しない。公開前なので仮の値。SHA（40桁のコミット）を置き換える
+      - uses: aptmara/behavioral-diff/comment@SHA

@@ -98,3 +98,25 @@ def test_every_change_is_told_somewhere():
             assert f"`{name}`" in text, (name, rows)
             checked += 1
     assert checked > 1000
+
+
+def test_same_rows_and_same_text_are_told_once():
+    log = [call("LOG(x)", shape=s) for s in ("a", "b")]
+    f = function("F", [log[0], log[0]], [log[1], log[1]])
+    rows = told(f)
+    assert len(rows) == 1 and rows[0][2] == ["`LOG(x)`"] and "書かれた文は同じ" in rows[0][3][0]
+
+
+def test_long_else_chains_and_declared_conditions_are_short():
+    chain = tuple((f"a == {i}", "% でないとき") for i in range(5)) + (("a == 9", "% のとき"),)
+    assert when_text(chain) == "`a == 9` のとき、かつ ほかの5個の条件に当てはまらないとき"
+    assert when_text(chain[:2]) == "`a == 0` でないとき、かつ `a == 1` でないとき"
+    assert when_text(chain[:5]).count("でないとき") == 5  # すべて否定なら省かない
+    assert when_text((("auto* p = Get<T>(e)", "% のとき"),)) == "`p` が有効なとき（`Get<T>(e)`）"
+    assert when_text((("a == b", "% のとき"),)) == "`a == b` のとき"
+
+
+def test_chained_calls_are_not_merged():
+    names = ["log().SetA(\")\", f(1))", "log().SetB(x)", "log().SetB(y)"]
+    rows = told(function("F", [], [call(t) for t in names]))
+    assert [r[3] for r in rows] == [["`log().SetA` を実行"], ["`log().SetB` を実行"], ["`log().SetB` を実行"]]

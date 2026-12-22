@@ -23,8 +23,8 @@ jobs:
           persist-credentials: false
           lfs: false
 
-      # 公開前なので仮の値。OWNER と SHA（40桁のコミット）を置き換える
-      - uses: OWNER/behavioral-diff@SHA
+      # 公開前なので仮の値。SHA（40桁のコミット）を置き換える
+      - uses: aptmara/behavioral-diff@SHA
         with:
           targets: DX_GAME
           ignore-defines: WIKIGOLF_BUILD_COMMIT
