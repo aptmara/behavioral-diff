@@ -428,7 +428,7 @@ nav a{display:block;padding:8px 12px;border-radius:12px;color:inherit;text-decor
 .chart .edge{fill:none;stroke:var(--mute);stroke-width:1.5}.chart .tip{fill:var(--mute)}.chart .edge.added{stroke:var(--addl);stroke-width:2}.chart .tip.added{fill:var(--addl)}.chart .edge.removed{stroke:var(--dell);stroke-width:2;stroke-dasharray:6 4}.chart .tip.removed{fill:var(--dell)}.chart .edge.aside{stroke-dasharray:2 4}
 .access{width:auto;min-width:min(100%,520px)}.access th,.access td{padding:6px 16px 6px 0}.access tbody th{font:13px var(--mono);overflow-wrap:anywhere}.acc{display:inline-block;margin-right:6px;padding:0 7px;border-radius:3px;background:var(--soft);font-size:13px}.acc.added{background:var(--add);color:var(--addt);font-weight:650}.acc.removed{background:var(--del);color:var(--delt);font-weight:650}
 details{margin:10px 0}summary{cursor:pointer}
-@media (max-width:760px){.diffs{font-size:14px}.diffs th,.diffs td{padding:10px 8px}.summary div{padding:12px 14px}.wrap{padding:0 14px}h1{font-size:27px}h2{font-size:22px}.story{padding:18px 16px}.detail{grid-template-columns:minmax(0,1fr)}.js nav{position:static;max-height:none}.panel{padding:16px 14px}.mapbox{overflow-x:auto}.map{min-width:820px}}
+@media (max-width:760px){.diffs{font-size:14px}.diffs th,.diffs td{padding:10px 8px}.summary div{padding:12px 14px}.summary dd{font-size:24px}.wrap{padding:0 14px}h1{font-size:27px}h2{font-size:22px}.story{padding:18px 16px}.detail{grid-template-columns:minmax(0,1fr)}.js nav{position:static;max-height:none}.panel{padding:16px 14px}.mapbox{overflow-x:auto}.map{min-width:820px}}
 @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 """
 
