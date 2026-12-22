@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 
 from .behavior import groups, passed, when_text
+from .mermaid import MAX_CELLS, change_map, changes_flow, flow_chart
 from .summary_md import empty_text, escape, has_missing
 
 MARKER = "<!-- behavioral-diff -->"
@@ -24,6 +25,14 @@ MAX_TEXT = 300
 MAX_UNCHECKED = 20
 MAX_UNCHECKED_TEXT = 120
 MAX_UNCHECKED_LENGTH = 15_000
+MAX_CHARTS = 8
+MAX_OPEN_CHARTS = 2
+MAX_OPEN_CHART_LENGTH = 3_000  # これより長い図は折りたたむ
+MAX_OPEN_FILES = 4  # 変更マップのファイルがこれより多ければ折りたたむ
+MAX_CHARTS_LENGTH = 30_000
+MIN_CHARTS_LENGTH = 10_000  # 動作差分の表が長くても、図に残す分
+MAX_MAP_LENGTH = 10_000
+CHART_TEXT = 8_000  # 図の節で、図以外の文が使う長さの上限
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
@@ -105,6 +114,66 @@ def _behavior(functions: list, room: int) -> list:
     if estimated:
         out += ["条件ときっかけは、このPRで変わった代入や引数を、同じ名前でたどってまとめた推定です。", ""]
     return out
+
+
+def _names(functions: list) -> str:
+    names = "、".join(_text(f["short_name"], MAX_UNCHECKED_TEXT) for f in functions[:MAX_UNITS])
+    return f"{len(functions)}関数（{names}{' など' if len(functions) > MAX_UNITS else ''}）"
+
+
+def _charts(functions: list, room: int) -> list:
+    """関数ごとのフローチャート。描けなかった関数も名前を出す。"""
+    shown, folded, missing, still = [], [], [], []
+    targets = [f for f in functions if not _one_sided(f)]
+    for function in targets:
+        if not changes_flow(function["flow"]):
+            still.append(function)
+            continue
+        if len(shown) + len(folded) == MAX_CHARTS:
+            missing.append(function)
+            continue
+        chart = flow_chart(function["flow"])
+        if chart is None or len(chart) > room:
+            missing.append(function)
+            continue
+        room -= len(chart)
+        block = [f"**{_text(function['short_name'], MAX_UNCHECKED_TEXT)}**", "", chart, ""]
+        (shown if len(shown) < MAX_OPEN_CHARTS and len(chart) <= MAX_OPEN_CHART_LENGTH else folded).append(block)
+    if not targets:
+        return []
+    out = ["### 関数の詳細", ""]
+    if shown or folded:
+        out += ["緑は追加、赤の破線は削除、黄は変更です。変更のない処理は1つにまとめています。", ""]
+    out += [line for block in shown for line in block]
+    if folded:
+        out += ["<details>", f"<summary>{'ほかの関数' if shown else '関数'}のフローチャート {len(folded)}件</summary>", ""]
+        out += [line for block in folded for line in block]
+        out += ["</details>", ""]
+    if missing:
+        out += [f"図が大きいか数が多いため、{_names(missing)}のフローチャートは詳しいレポートにだけあります。", ""]
+    if still:
+        out += [f"{_names(still)}は、処理の流れに差がないため図がありません（宣言などの変更）。", ""]
+    return out
+
+
+NO_MAP = ["長さの都合で、変更マップを省略しています。詳しいレポートを確認してください。", ""]
+
+
+def _map(functions: list, room: int) -> list:
+    """変更マップ。room に入らなければ、載せる関数を減らす。"""
+    if len(functions) < 2:
+        return []
+    cells = MAX_CELLS
+    chart, hidden = change_map(functions, cells)
+    while len(chart) > min(MAX_MAP_LENGTH, room - 200):
+        cells = min(cells, len(functions)) * 3 // 4
+        if cells < 2:
+            return NO_MAP
+        chart, hidden = change_map(functions, cells)
+    lines = [chart, ""] + ([f"ほか{hidden}関数", ""] if hidden else [])
+    if chart.count("\nsubgraph ") > MAX_OPEN_FILES:
+        lines = ["<details>", f"<summary>{len(functions)}関数をファイルごとに見る</summary>", "", *lines, "</details>", ""]
+    return ["### 変更マップ", "", *lines]
 
 
 def _listed(functions: list) -> list:
@@ -210,7 +279,15 @@ def render_comment(report: dict, run_url: str) -> str:
     elif all(map(_one_sided, functions)):
         body = [_unchanged_text(report), ""]
     else:
-        body = _behavior(functions, MAX_LENGTH - _length(head + listed + unchecked + footer))
+        room = MAX_LENGTH - _length(head + listed + unchecked + footer)
+        room -= _length(NO_MAP)
+        few = _charts(functions, min(MIN_CHARTS_LENGTH, room // 2))
+        table = _behavior(functions, room - _length(few))
+        # 表に使わなかった分を図に回す。図の前後の文の分も空けておく
+        spare = min(MAX_CHARTS_LENGTH, room - _length(table) - CHART_TEXT)
+        body = (_charts(functions, spare) if spare > MIN_CHARTS_LENGTH else few) + table
+    room = MAX_LENGTH - _length(head + body + listed + unchecked + footer)
+    head += _map(functions, room)
     return _join(head + body + listed + unchecked + footer)
 
 

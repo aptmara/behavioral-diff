@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter
 from difflib import SequenceMatcher
 
@@ -14,6 +15,10 @@ CONTAINERS = frozenset({"condition", "loop", "try"})
 MAX_FUZZY_PAIRS = 40_000
 # 移動の候補がこれを超える区間では移動を探さない（削除と追加として示す）
 MAX_MOVE_CANDIDATES = 3_000
+
+
+# 次の文へ必ず進まないと言える終了の書き出し。マクロの中の return などは条件付きかもしれないので含めない
+_LEAVING = re.compile(r"(?:break|continue|return|throw|co_return|raise|goto)\b")
 
 
 class _Info:
@@ -344,8 +349,34 @@ def _count(entry: dict) -> int:
     return 1 + sum(_count(c) for c in entry["children"])
 
 
+def leaves(text: str) -> bool:
+    """終了（kind が exit）の文が、必ず次へ進まない書き方か。"""
+    return bool(_LEAVING.match(text))
+
+
+def stays(entry: dict) -> bool:
+    """変更がなくてもまとめない節か。まとめると、終了することが分からなくなる。"""
+    return entry["op"] != "fold" and (entry["kind"] == "exit" or always_ends(entry))
+
+
+def always_ends(entry: dict) -> bool:
+    """この節の次へは進まないと言えるか。新旧のどちらにもある節に使う。"""
+    if entry["op"] == "fold":
+        return False
+    if entry["kind"] == "exit":
+        return all(leaves(entry[side]["text"]) for side in ("before", "after") if entry[side])
+    children = entry.get("children") or []
+    paths = {slot: [c for c in children if c.get("slot") == slot] for slot in SLOTS}
+    if entry["kind"] == "condition":
+        return all(paths[slot] and always_ends(paths[slot][-1]) for slot in ("then", "else"))
+    if entry["kind"] == "try":
+        return bool(paths["body"]) and always_ends(paths["body"][-1]) and all(
+            c.get("children") and always_ends(c["children"][-1]) for c in paths["catch"])
+    return False
+
+
 def _fold(entries: list) -> list:
-    """同じ slot で連続する、内側にも変更のない same を 2 件以上ならまとめる。"""
+    """同じ slot で連続する、内側にも変更のない same を 2 件以上ならまとめる。必ず終了する節は残す。"""
     result: list = []
     run: list = []
 
@@ -357,7 +388,7 @@ def _fold(entries: list) -> list:
         run.clear()
 
     for entry in entries:
-        if entry["op"] != "fold" and _unchanged(entry):
+        if entry["op"] != "fold" and _unchanged(entry) and not stays(entry):
             if run and run[0]["slot"] != entry["slot"]:
                 flush()
             run.append(entry)

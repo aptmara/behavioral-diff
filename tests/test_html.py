@@ -47,6 +47,21 @@ def test_skipped_count_excludes_removed_and_includes_moved():
         "変更前はここで終了（変更後はこの後の1件へ進む）"]
 
 
+def test_replaced_exit_does_not_claim_the_rest_is_reached():
+    def one(op, side, text):
+        return {"op": op, "kind": "exit", "slot": "body", "children": [], "before": None, "after": None,
+                side: {"text": text, "line": 1}}
+
+    flow = [one("removed", "before", "return 1"), one("added", "after", "return 2"), {"op": "fold", "slot": "body", "count": 3}]
+    assert tails(flowchart.chart(flow)) == ["変更前はここで終了", "ここで終了（この後の3件を通らない）"]
+
+
+def test_macro_exit_is_not_certain():
+    page = flowchart.chart([{"op": "added", "kind": "exit", "slot": "body", "children": [], "before": None,
+                             "after": {"text": "RETURN_IF_FAILED(hr)", "line": 1}}])
+    assert tails(page) == ["ここで終了することがある"] and "関数の終わり" in page
+
+
 def test_no_count_when_moved_statements_surround_the_exit():
     then = [call("A()", slot="then"), call("B()", slot="then")]
     before = [when("q", *then)]
@@ -63,8 +78,8 @@ def test_switch_counts_only_its_own_case():
     before = switch([call("A()"), end], [call("B()"), call("C()")])
     after = switch([when("k", exit_()), call("A()"), node("exit", "break")], [call("B()"), call("C()")])
     page = rendered(before, after)
-    # A() と break は省略されて種類が分からないので、次の分岐先へ続かないとは言えない
-    assert tails(page) == ["ここで終了"]
+    # break は省略されないので、次の分岐先へ続かないと分かる
+    assert tails(page) == ["ここで終了（この後の2件を通らない）"]
     before = switch([call("A()"), node("exit", "break", shape="b")], [call("B()")])
     after = switch([when("k", exit_()), call("A(2)", shape="a2"), node("exit", "break", shape="b2")], [call("B()")])
     assert tails(rendered(before, after)) == ["ここで終了（この後の2件を通らない）"]

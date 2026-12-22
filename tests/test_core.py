@@ -71,6 +71,24 @@ def test_early_return_is_added_and_rest_folded():
     assert [(c["kind"], c["descendants"]) for c in changes] == [("condition_added", 1)]
 
 
+def test_fold_keeps_statements_that_always_end():
+    def tree(*extra):
+        both = node("condition", "b", node("exit", "return 1", slot="then"), node("exit", "return 2", slot="else"), line=5)
+        guard = node("condition", "g", *calls("A", "B"), node("exit", "return", line=3), line=1)
+        return [guard, *calls("C", "D"), both, *extra]
+
+    result, _ = flow(tree(), tree(node("call", "New()", line=9)))
+    assert shape(result) == [("fold", 6), ("same", "b", [("same", "return 1"), ("same", "return 2")]), ("added", "New()")]
+    changed, _ = flow([node("condition", "g", *calls("A", "B"), node("exit", "return", line=3))],
+                      [node("condition", "g", node("call", "N()"), *calls("A", "B"), node("exit", "return", line=3))])
+    assert shape(changed) == [("same", "g", [("added", "N()"), ("fold", 2), ("same", "return")])]
+
+
+def test_leaves_needs_a_whole_word():
+    assert all(map(treediff.leaves, ("return", "return;", "break", "throw E()", "goto end")))
+    assert not any(map(treediff.leaves, ("return_if(a)", "RETURN_IF_FAILED(hr)", "throw_if(a)", "")))
+
+
 def test_condition_change_keeps_children():
     def tree(op, value):
         return [node("condition", f"stamina {op} 10", node("assign", f"velocity = {value}", slot="then"),

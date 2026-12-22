@@ -29,7 +29,7 @@ C++ の PR を変更前後で静的に解析し、コード構造の変化をレ
 - [examples/behavioral-diff.yml](examples/behavioral-diff.yml): 解析。読み取り権限だけで PR のコードを扱います。
 - [examples/behavioral-diff-comment.yml](examples/behavioral-diff-comment.yml): 投稿。解析の完了（`workflow_run`）で起動し、`pull-requests: write` を持ちます。PR のコードは取得も実行もしません。
 
-コメントは PR ごとに1件で、再実行すると同じコメントを更新します。投稿のファイルは既定ブランチに入るまで動きません。解析の `artifact-name` を変えた場合は、投稿側の `artifact-name` も合わせてください。`token` を別のトークンにすると、前のコメントを見つけられず、毎回新しく投稿します。
+コメントには、変更マップ、変更した関数のフローチャート、条件ごとの動作差分が載ります。コメントは PR ごとに1件で、再実行すると同じコメントを更新します。投稿のファイルは既定ブランチに入るまで動きません。解析の `artifact-name` を変えた場合は、投稿側の `artifact-name` も合わせてください。`token` を別のトークンにすると、前のコメントを見つけられず、毎回新しく投稿します。
 
 解析の結果は PR のコードが動いた後の成果物なので、改ざんは防げません。自動承認やマージの根拠に使わないでください。
 

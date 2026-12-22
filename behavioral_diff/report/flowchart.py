@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from html import escape
 
+from ..core.treediff import leaves, stays
+
 OP = {"added": "追加", "removed": "削除", "changed": "変更"}
 CHAR, LINE, HEAD, GAP = 7.5, 17, 18, 28
 BOX, DIAMOND = 236, 244
@@ -97,7 +99,7 @@ def _sequence(nodes: list, rest: int | None = 0, in_try: bool = False, parent: s
         else:
             if parent == "try":
                 inside_try = True
-            unsure = rest is None or (n["op"] != "fold" and _moved_later(nodes[:i], n))
+            unsure = rest is None or _uncountable(nodes, i)
             after = None if unsure else rest + sum(map(_size, following))
         block = _node(n, after, inside_try, parent)
         parts += [_arrow([(0, y), (0, y + GAP)], n["op"]), _at(0, y + GAP, block.svg)]
@@ -240,8 +242,7 @@ def _text(n: dict) -> str:
 
 def _leaves(n: dict) -> bool:
     """この文の次へは進まないと言えるか。"""
-    return n["op"] != "fold" and n["kind"] == "exit" and _text(n).startswith(
-        ("break", "continue", "return", "throw", "co_return", "raise", "goto"))
+    return n["op"] != "fold" and n["kind"] == "exit" and leaves(_text(n))
 
 
 def _may_fall(case: dict, op: str) -> bool:
@@ -254,6 +255,16 @@ def _may_fall(case: dict, op: str) -> bool:
         if not side or not _leaves(side[-1]):
             return True
     return False
+
+
+def _uncountable(nodes: list, i: int) -> bool:
+    """i 番目の文の後に続く処理の件数を、正確に言えないか。"""
+    n = nodes[i]
+    if n["op"] == "fold":
+        return False
+    # 削除された終了の先でも、残りの途中で終了するなら、全部へ進むとは言えない
+    stops = n["op"] == "removed" and any(c["op"] != "removed" and stays(c) for c in nodes[i + 1:])
+    return stops or _moved_later(nodes[:i], n)
 
 
 def _moved_later(entries: list, n: dict) -> bool:
@@ -269,6 +280,8 @@ def _moved_later(entries: list, n: dict) -> bool:
 
 def _ending(n: dict, rest: int | None, in_try: bool) -> str:
     text = _text(n)
+    if not leaves(text):  # マクロなどは条件付きかもしれない
+        return ("変更前は" if n["op"] == "removed" and "only" not in n else "") + "ここで終了することがある"
     if text.startswith("break"):
         return "この繰り返し・分岐を抜ける"
     if text.startswith("continue"):
@@ -277,8 +290,6 @@ def _ending(n: dict, rest: int | None, in_try: bool) -> str:
     if text.startswith("goto"):
         return f"{before}指定の場所へ移る"
     throws = text.startswith(("throw", "raise"))
-    if not throws and not text.startswith(("return", "co_return")):
-        return f"{before}ここで終了"  # マクロなどは条件付きかもしれないので、件数を出さない
     if throws and in_try:
         return f"{before}例外を投げる"
     if n["op"] == "added" and rest:
@@ -398,7 +409,7 @@ def _exit(n: dict, rest, in_try) -> Block:
     text = "".join(f'<text class="ending" x="0" y="{shape.height + 18 + i * 16}" text-anchor="middle">'
                    f'{"■ " if not i else ""}{escape("".join(t for t, _ in line))}</text>' for i, line in enumerate(lines))
     return Block(f'<g data-ending="{escape(note, quote=True)}">{shape.svg}{text}</g>', shape.left, shape.right,
-                 shape.height + 8 + 16 * len(lines) + 4, False)
+                 shape.height + 8 + 16 * len(lines) + 4, not _leaves(n))
 
 
 def _frame(body: Block, title: str, op: str) -> Block:
