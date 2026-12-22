@@ -40,6 +40,14 @@ def run(project, request, jobs):
     return out
 
 
+def is_constructor_template(cursor):
+    """A constructor template is a FUNCTION_TEMPLATE cursor named like its class."""
+    if cursor.kind != K.FUNCTION_TEMPLATE:
+        return False
+    parent = cursor.semantic_parent
+    return parent.kind in SCOPE_KINDS - {K.NAMESPACE} and cursor.spelling.split("<")[0] == parent.spelling.split("<")[0]
+
+
 def precompile_specs(project, units, tasks, folder):
     """One precompiled header of the /FI files for each group of units with identical arguments.
 
@@ -197,6 +205,7 @@ class Unit:
         included.update(filter(None, (self.rel(i.include.name) for i in tu.get_includes())))
         self.wanted = included & ({task["rel"]} | set(task["files"]))
         self.ranges = {rel: [] for rel in self.wanted}
+        self.inactive = {}  # rel -> [(start, end)] removed by #if
         self.functions = []  # (key, (path, offset), facts)
 
     def rel_of(self, cursor):
@@ -223,15 +232,28 @@ class Unit:
                     self.macro(cursor, rel)
             else:
                 declarations.append(cursor)
+        for name, start, end in skipped_ranges(self.tu):
+            self.inactive.setdefault(self.rel(name), []).append((start, end))
         for cursor in declarations:
             self.visit(cursor, False)
-        inactive = {}
-        for name, start, end in skipped_ranges(self.tu):
-            inactive.setdefault(self.rel(name), []).append((start, end))
         files = [{"path": rel, "unit": self.task["id"],
-                  "outside_shape": self.context(rel).source.outside_shape(self.ranges[rel], inactive.get(rel, ()))}
+                  "outside_shape": self.context(rel).source.outside_shape(self.ranges[rel], self.inactive.get(rel, ()))}
                  for rel in sorted(self.wanted)]
         return {"status": "ok", "diagnostics": [], "files": files, "functions": self.numbered()}
+
+    def inactive_of(self, rel, source, start, end):
+        """The #if'ed out regions that begin in [start, end), and the preprocessor directives outside them.
+
+        A region covers at least two lines; a directive is reported with its first line as start and end."""
+        regions = sorted(set(self.inactive.get(rel, ())))
+        found = [(s, source.line(s), source.line(max(s, e - 1)), source.slice(s, e))
+                 for s, e in regions if start <= s < end]
+        # Only the regions found above: a header read twice is skipped as a whole from before the function.
+        hidden = [(first, last) for first, last in regions if start <= first < end]
+        found += [(s, source.line(s), source.line(s), tokens) for s, tokens in source.directives(start, end)
+                  if not any(first <= s < last for first, last in hidden)]
+        return [{"start": first, "end": last, "shape": sha([t[2].decode("utf-8", "replace") for t in tokens])}
+                for _, first, last, tokens in sorted(found, key=lambda item: item[0])]
 
     def numbered(self):
         """In file order, with keys that are unique in the unit."""
@@ -329,8 +351,14 @@ class Unit:
             key += "|requires:" + sha(constraints)
         signature = sha([cursor.kind.name, type_name(cursor.result_type), str(const),
                          *(type_name(c.type) for c in parameters), *written])
-        self.functions.append((key, (rel, start.offset), {
+        facts = {
             "key": key, "scope": scope, "name": name, "display": display, "unit": self.task["id"],
             "range": {"path": rel, "start": start.line, "end": end.line},
             "signature_shape": signature, "tokens": tokens_hash(context.source, cursor),
-            "nodes": nodes, "accesses": accesses, "unresolved": unresolved}))
+            "nodes": nodes, "accesses": accesses, "unresolved": unresolved}
+        inactive = self.inactive_of(rel, context.source, start.offset, end.offset)
+        if inactive:
+            facts["inactive"] = inactive
+        if cursor.kind not in (K.CONSTRUCTOR, K.DESTRUCTOR) and not is_constructor_template(cursor):
+            facts["returns"] = cursor.result_type.spelling
+        self.functions.append((key, (rel, start.offset), facts))

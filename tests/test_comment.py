@@ -87,7 +87,7 @@ def test_stays_within_limit(count, rows):
     dropped = re.search(r"条件 (\d+)件を省略", body)
     assert dropped and body.count("#### ") + int(dropped[1]) == count
     assert body.count("<details>") == body.count("</details>") and body.count("<code>") == body.count("</code>")
-    assert re.search(r"ほか\d+件\n\n</details>", body) and body.rstrip().endswith("`aaaaaaa`")
+    assert "| 60 | " in body and re.search(r"<br>ほか\d+件 \|\n\n</details>", body) and body.rstrip().endswith("`aaaaaaa`")
     assert all(line.endswith("|") for line in body.splitlines() if line.startswith("|"))
 
 
@@ -618,3 +618,130 @@ def test_too_large_to_draw(fake, monkeypatch, limit, size):
     body = fake.writes[0][2]
     assert "変更が大きすぎてコメントには表示できません" in body and "変更した関数 2" in body
     assert "未確認の範囲 1件" in body and RUN_URL in body and "Do0" not in body
+
+
+# ---- シグネチャと、今の構成で無効な部分
+
+
+def signature(name, before="f(int)", after="f(long)", returns=("void", "void"), flow=None):
+    return {**function(name, flow or [node("x", "same")], "signature_changed"),
+            "before_display": before, "after_display": after,
+            "before_returns": returns[0], "after_returns": returns[1]}
+
+
+def hidden(*ranges):
+    return [{"side": side, "start": start, "end": end} for side, start, end in ranges]
+
+
+def test_signature_changes_are_listed():
+    value = report([signature("A"), signature("B", "B()", "B()", ("int", "long")), signature("C", "C()", "C()")])
+    comment.check_report(value, HEAD)
+    body = render_comment(value, RUN_URL)
+    assert "#### 宣言が変わった関数" in body and "<summary>宣言が" not in body
+    assert "| A | f(int) | f(long) |" in body
+    assert "| B | int B() | long B() |" in body
+    assert "| C | C() | 関数の宣言（修飾子、既定引数、型の別名など）が変わっています。表示名は同じです |" in body
+    assert body.index("### 関数の詳細") < body.index("宣言が変わった関数") < body.index("### 動作差分")
+    body = render_comment(report([signature(f"F{i}") for i in range(40)]), RUN_URL)
+    assert "<summary>宣言が変わった関数 40件</summary>" in body and "ほか10件" in body
+
+
+def test_inactive_changes_are_told_for_functions_with_and_without_chart():
+    drawn = {**function("Drawn"), "inactive_changes": hidden(("after", 236, 244), ("after", 340, 352))}
+    still = {**function("Still", [node("x", "same")]), "inactive_changes": hidden(("before", 7, 7), ("after", 8, 9))}
+    many = {**function("Many"), "inactive_changes": hidden(*[("after", i * 3, i * 3 + 1) for i in range(1, 9)])}
+    new = {**function("New", match="added"), "inactive_changes": hidden(("after", 1, 3))}
+    value = report([drawn, still, many, new])
+    comment.check_report(value, HEAD)
+    body = render_comment(value, RUN_URL)
+    note = ("この図に出ていない変更: プリプロセッサの行（<code>&#35;\u200bifdef</code> など）か、今の構成で無効な部分の"
+            "変更後 236〜244行、340〜352行")
+    assert note in body and body.index("**Drawn**") < body.index(note) < body.index("```mermaid", body.index("**Drawn**"))
+    listed = body.split("図に出ないプリプロセッサの行か、無効な部分の変更がある関数")[1]
+    assert "- Still: " in listed and "の変更前 7行、変更後 8〜9行" in listed and "- Drawn" not in listed
+    assert "、ほか3件" in body and "図に出ない変更: プリプロセッサの行" in body.split("新規関数 1件</summary>")[1]
+
+
+def test_long_notes_stay_within_limit():
+    functions = []
+    for i in range(150):
+        item = signature(f"F{i}" + "x" * 100, "f(" + "@" * 400 + ")", "g(" + "#" * 400 + ")",
+                         flow=conditions(1, 10, "value" * 20)[0]["flow"])
+        item["inactive_changes"] = hidden(*[("after", 100_000 * k, 100_000 * k + 5) for k in range(1, 9)])
+        functions.append(item)
+    functions += [{**function(f"New{i}" + "y" * 200, match="added"), "inactive_changes": hidden(("after", 1, 2))}
+                  for i in range(100)]
+    body = render_comment(report(functions, [warning("@" * 500, detail="#" * 500)] * 60), RUN_URL)
+    assert len(body) <= MAX_LENGTH and "宣言が変わった関数 150件" in body
+    assert "図に出ないプリプロセッサの行" in body and body.count("<details>") == body.count("</details>")
+
+
+def test_hostile_signature():
+    evil = "@user #12 </details> a|b <img src=x> http://x.example `q` $x$"
+    value = report([signature(evil, evil, evil + "2", (evil, evil + "x"))])
+    body = render_comment(value, RUN_URL)
+    shown = re.sub(r"&#\d+;", "", re.sub(r"```mermaid\n.*?\n```", "", body, flags=re.S))
+    for raw in ("@user", "#12", "<img", "http://", "$x$", "a|b"):
+        assert raw not in shown.replace(MARKER, ""), raw
+    assert body.count("</details>") == body.count("<details>")
+
+
+@pytest.mark.parametrize("key, value", [
+    ("before_returns", 1), ("after_display", ["x"]), ("inactive_changes", "x"),
+    ("inactive_changes", [{"side": "both", "start": 1, "end": 2}]),
+    ("inactive_changes", [{"side": "after", "start": "1", "end": 2}]),
+    ("inactive_changes", [{"side": "after", "start": 3, "end": 2}]),
+])
+def test_new_items_are_checked(key, value):
+    with pytest.raises(ValueError):
+        comment.check_report(report([{**function(), key: value}]), HEAD)
+
+
+def test_old_report_without_new_items():
+    old = {**function(match="signature_changed"), "before_display": "f(int)", "after_display": "f(long)"}
+    comment.check_report(report([old]), HEAD)
+    body = render_comment(report([old]), RUN_URL)
+    assert "| Judge | f(int) | f(long) |" in body and "ifdef" not in body
+
+
+def test_notes_do_not_depend_on_report_ids():
+    drawn = {**function("Drawn"), "id": "same", "inactive_changes": hidden(("after", 1, 2))}
+    still = {**function("Still", [node("x", "same")]), "id": "same", "inactive_changes": hidden(("after", 5, 6))}
+    body = render_comment(report([drawn, still]), RUN_URL)
+    assert "- Still: " in body and "- Drawn: " not in body
+
+
+def test_long_signature_that_looks_the_same_is_marked():
+    head = "f(" + "unsigned long long, " * 30
+    body = render_comment(report([signature("A", head + "int)", head + "char)")]), RUN_URL)
+    assert "（省略された後半が異なります） |" in body
+
+
+def unchecked_rows(body):
+    part = body.split("<summary>未確認の範囲の一覧</summary>")[1].split("</details>")[0]
+    return [line for line in part.splitlines() if line.startswith("| ") and not line.startswith("| 内容")]
+
+
+def test_same_warnings_are_grouped():
+    warnings = [warning(f"f{i}.cpp") for i in range(60)]
+    warnings += [{**warning("z.h", detail=""), "message": "別の内容"}, {**warning(None, detail="理由2"), "message": "別の内容"}]
+    body = render_comment(report(warnings=warnings), RUN_URL)
+    first, second = unchecked_rows(body)
+    assert first.startswith("| 解析できませんでした | 60 | f0.cpp（理由）<br>f1.cpp（理由）<br>") and first.endswith("<br>ほか40件 |")
+    assert "f19.cpp" in first and "f20.cpp" not in first
+    assert second == "| 別の内容 | 2 | z.h<br>理由2 |" and "未確認の範囲 62件" in body
+
+
+def test_many_long_kinds_of_warnings_stay_within_limit():
+    warnings = [{**warning("@" * 500, detail="#" * 500), "message": f"{i}" + "|" * 200} for i in range(30) for _ in range(25)]
+    body = render_comment(report(warnings=warnings), RUN_URL)
+    rows = unchecked_rows(body)
+    assert len(body) <= MAX_LENGTH and sum(map(len, rows)) + len(rows) <= comment_md.MAX_UNCHECKED_LENGTH
+    hidden_kinds, hidden_count = map(int, re.search(r"ほか(\d+)種類 (\d+)件", body).groups())
+    assert len(rows) + hidden_kinds == 30
+    assert sum(int(row.split(" | ")[1]) for row in rows) + hidden_count == 750
+
+
+def test_declaration_change_is_not_called_a_type_change():
+    body = render_comment(report([signature("A", "A()", "A()", flow=[])]), RUN_URL)
+    assert "関数の宣言を変更" in body and "引数や戻り値" not in body

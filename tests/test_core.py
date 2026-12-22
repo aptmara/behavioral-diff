@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import random
+import time
 from pathlib import Path
 
 from behavioral_diff.core import facts, treediff
@@ -409,8 +410,11 @@ def report_for(before_units, after_units, changed, before_functions=(), after_fu
             result["config"] = unit["config"]
             if ids[unit["id"]] in fail[side]:
                 result["status"] = "failed"
+        # 実際のアダプタと同じく、主ファイルと変更ファイルのうち読み込んだものを返す。outside が None なら読み込まない
+        wanted = {path for _, old, new in changed for path in (old, new)} | outside[side].keys()
         data["files"] = [{"path": p, "unit": u["id"], "outside_shape": outside[side].get(p, "same")}
-                         for u in entries for p in u["inputs"] if p in outside[side]]
+                         for u in entries for p in u["inputs"]
+                         if (p in wanted or p == u["key"]) and outside[side].get(p, "same") is not None]
         data["functions"] = [{**f, "unit": u["id"]} for u in entries for f in functions
                              if f["range"]["path"] in u["inputs"] and f.get("in", u["config"]) == u["config"]]
         extracts.append(parse_extract(data, plans[-1]))
@@ -435,11 +439,11 @@ def source(path="a.cpp", text="Go()", **extra):
 
 def test_outside_on_one_side():
     both = {"a.cpp": {"a.cpp": "1"}}, {"a.cpp": {"a.cpp": "2"}}
-    report = report_for(*both, MODIFIED, outside=({}, {"a.cpp": "x"}))
+    report = report_for(*both, MODIFIED, outside=({"a.cpp": None}, {"a.cpp": "x"}))
     assert warned(report) == [("outside_unknown", "a.cpp")] and report["summary"]["outside_changed"] == 0
     assert "構造差分は 0件" not in render_summary(report)
     # 解析の失敗を示したファイルには重ねない
-    report = report_for(*both, MODIFIED, outside=({}, {"a.cpp": "x"}), fail=(("a.cpp",), ()))
+    report = report_for(*both, MODIFIED, outside=({"a.cpp": None}, {"a.cpp": "x"}), fail=(("a.cpp",), ()))
     assert warned(report) == [("before_failed", "a.cpp")]
     for status, old, new, shapes in (("added", None, "a.cpp", ({}, {"a.cpp": "x"})),
                                      ("deleted", "a.cpp", None, ({"a.cpp": "x"}, {}))):
@@ -488,7 +492,8 @@ def test_unit_on_one_side_of_the_build_is_not_added_or_removed(changed):
 
 def test_unit_of_added_file_is_still_added():
     report = report_for({}, {"a.cpp": ["a.cpp"]}, [("added", None, "a.cpp")], [], [source()])
-    assert report["summary"]["added"] == 1 and warned(report) == []
+    # 追加したファイルには関数外があるので、その警告だけが出る
+    assert report["summary"]["added"] == 1 and warned(report) == [("outside_changed", "a.cpp")]
 
 
 def test_failed_unit_does_not_hide_an_input_shared_with_compared_units():
@@ -585,3 +590,135 @@ def test_analyzer_survives_stat_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "stat", stat)
     with pytest.raises(AnalyzerError, match="時間切れ"):
         ProcessAnalyzer("fake_adapter", timeout=0.5).plan(tmp_path, tmp_path / "s.json")
+
+
+def test_header_that_no_unit_read_is_not_reported_as_analyzed():
+    """inputs は文字上の #include をたどるので、無効な #ifdef の中のヘッダーも入る。"""
+    unit = {"a.cpp": {"a.cpp": "1", "h.h": "2"}}
+    for status, old in (("added", None), ("modified", "h.h")):
+        before = {"a.cpp": {"a.cpp": "1", "h.h": "1"} if old else {"a.cpp": "1"}}
+        changed = [(status, old, "h.h")]
+        report = report_for(before, unit, changed, outside=({"h.h": None}, {"h.h": None}))
+        (item,) = report["files"]
+        assert not item["analyzed"] and warned(report) == [("unresolved_file", "h.h")]
+        assert "読み込まれておらず" in report["warnings"][0]["message"]
+        read = report_for(before, unit, changed)
+        assert read["files"][0]["analyzed"] and ("unresolved_file", "h.h") not in warned(read)
+
+
+def test_unread_header_is_not_warned_again_when_every_unit_failed():
+    units = ({"a.cpp": {"a.cpp": "1", "h.h": digest}} for digest in ("1", "2"))
+    report = report_for(*units, [("modified", "h.h", "h.h")], fail=((), ("a.cpp",)))
+    assert warned(report) == [("unit_failed", "a.cpp")] and not report["files"][0]["analyzed"]
+
+
+def inactive(*items):
+    return [{"start": start, "end": end, "shape": shape_} for start, end, shape_ in items]
+
+
+def test_inactive_parts_are_compared_in_order():
+    def one(call, *items):
+        return function("F", [node("call", call)], end=40, inactive=inactive(*items), tokens=str(items) + call)
+
+    def run(old, new):
+        return report_of([UNIT], [dict(UNIT, inputs={"src/a.cpp": "h2"})], [dict(old, unit="U1")],
+                         [dict(new, unit="U1")])
+
+    # 行がずれただけなら差にしない
+    (changed,) = run(one("A()", (3, 5, "r")), one("B()", (8, 10, "r")))["functions"]
+    assert changed["inactive_changes"] == []
+    # 指示行の追加と、隣り合う範囲のまとめ
+    (changed,) = run(one("A()", (3, 5, "r"), (9, 9, "#endif")),
+                     one("B()", (3, 6, "s"), (7, 7, "#ifdef X"), (9, 9, "#endif"), (12, 12, "#endif")))["functions"]
+    assert changed["inactive_changes"] == [{"side": "before", "start": 3, "end": 5},
+                                           {"side": "after", "start": 3, "end": 7},
+                                           {"side": "after", "start": 12, "end": 12}]
+    assert [c["kind"] for c in changed["changes"]] == ["call_removed", "call_added"]
+    # 無効な部分だけが違う関数は、分類できない変更のまま
+    report = run(one("A()", (3, 5, "r")), one("A()", (3, 6, "s")))
+    assert report["functions"] == [] and report["summary"]["unclassified"] == 1
+    (warning,) = [w for w in report["warnings"] if w["kind"] == "unclassified_changed"]
+    assert warning["message"] == "関数内の、プリプロセッサの行（#ifdef など）か、今の構成で無効な部分に変更があります"
+    report = run(one("A()"), function("F", [node("call", "A()")], end=40, tokens="other"))
+    assert [w["message"] for w in report["warnings"]] == ["関数内に分類できない変更があります"]
+    # 新規の関数は、指示行を除く無効な領域すべて
+    added = run(function("G", [], end=40), one("A()", (3, 5, "r"), (9, 9, "#endif")))["functions"]
+    (new,) = [f for f in added if f["match"] == "added"]
+    assert new["inactive_changes"] == [{"side": "after", "start": 3, "end": 5}]
+
+
+@pytest.mark.parametrize("entry", [{"start": 30, "end": 31, "shape": "s"}, {"start": 3, "end": 2, "shape": "s"},
+                                   {"start": 3, "end": 4}])
+def test_inactive_lines_are_checked(entry):
+    with pytest.raises(FactsError):
+        parsed([], inactive=[entry])
+
+
+def moved_report(before_nodes, after_nodes, before_items, after_items, tokens=("a", "b")):
+    def one(nodes, items, token):
+        statements = [node("call", text, line=line) for text, line in nodes]
+        return function("F", statements, end=10_000, inactive=inactive(*items), tokens=token, unit="U1")
+
+    return report_of([UNIT], [dict(UNIT, inputs={"src/a.cpp": "h2"})], [one(before_nodes, before_items, tokens[0])],
+                     [one(after_nodes, after_items, tokens[1])])
+
+
+def test_inactive_parts_that_moved_past_a_statement():
+    items = (3, 3, "#ifndef"), (5, 5, "#endif")
+    before = [("g = 1", 2), ("x()", 4), ("y()", 6)]
+    # #endif が y() の後ろへ。図には g だけが出る
+    report = moved_report(before, [("g = 2", 2), ("x()", 4), ("y()", 5)], items, ((3, 3, "#ifndef"), (6, 6, "#endif")))
+    (changed,) = report["functions"]
+    assert changed["inactive_changes"] == [{"side": "before", "start": 5, "end": 5},
+                                           {"side": "after", "start": 6, "end": 6}]
+    # flow に差がなくても同じ判定
+    report = moved_report(before[1:], [("x()", 4), ("y()", 5)], items, ((3, 3, "#ifndef"), (6, 6, "#endif")))
+    assert report["functions"] == [] and "プリプロセッサの行" in report["warnings"][-1]["message"]
+    # 無効な領域が y() の後ろへ
+    report = moved_report([("g = 1", 2), ("y()", 6)], [("g = 2", 2), ("y()", 3)], [(3, 5, "r")], [(4, 6, "r")])
+    assert len(report["functions"][0]["inactive_changes"]) == 2
+    # 近くの無関係な行の追加と変更では出ない
+    report = moved_report(before, [("g = 2", 2), ("new()", 3), ("x()", 5), ("z()", 7), ("y()", 8)], items,
+                          ((4, 4, "#ifndef"), (6, 6, "#endif")))
+    assert report["functions"][0]["inactive_changes"] == []
+
+
+def test_directives_that_swapped_places():
+    report = moved_report([("g = 1", 2)], [("g = 2", 2)], [(3, 3, "#define A"), (5, 5, "#undef A")],
+                          [(3, 3, "#undef A"), (5, 5, "#define A")])
+    assert {c["side"] for c in report["functions"][0]["inactive_changes"]} == {"before", "after"}
+
+
+def test_same_source_has_no_inactive_changes():
+    report = moved_report([("g()", 2)], [("h()", 2)], [(3, 5, "r")], [(6, 8, "s")], tokens=("same", "same"))
+    assert report["functions"][0]["inactive_changes"] == []
+
+
+def test_thousands_of_directives_do_not_hang():
+    many = [(n, n, "#endif" if n % 2 else "#ifdef") for n in range(3, 6003)]
+    nodes = [(f"s{i}()", 7000 + i) for i in range(2000)]
+    started = time.monotonic()
+    report = moved_report(nodes, nodes, many, many[1:])
+    assert report["functions"] == [] and report["summary"]["unclassified"] == 1
+    changed = moved_report([("g()", 1)], [("h()", 1)], many, many[1:])["functions"][0]["inactive_changes"]
+    # 上限を超えたら、黙って省かず全項目を変更扱いにする
+    assert changed == [{"side": "before", "start": 3, "end": 6002}, {"side": "after", "start": 4, "end": 6002}]
+    assert time.monotonic() - started < 10
+
+
+def test_one_function_in_two_configs_is_counted_once():
+    def units(digest):
+        return [{"id": f"U{i}", "key": f"{i}.cpp", "config": f"K{i}", "inputs": {"h.h": digest}} for i in (1, 2)]
+
+    def one(unit, text, token, *items):
+        return function("F", [node("call", text)], path="h.h", unit=unit, end=40, tokens=token, inactive=inactive(*items))
+
+    # K1 では指示行、K2 では無効な領域
+    report = report_of(units("1"), units("2"),
+                       [one("U1", "A()", "a", (3, 3, "#ifdef"), (5, 5, "#endif")), one("U2", "A()", "a", (3, 5, "p"))],
+                       [one("U1", "B()", "b", (3, 3, "#ifdef"), (5, 5, "#endif")), one("U2", "B()", "b", (3, 5, "q"))],
+                       changed_path="h.h")
+    assert report["summary"]["changed"] == 1
+    (changed,) = report["functions"]
+    assert changed["inactive_changes"] == [{"side": "before", "start": 3, "end": 5},
+                                           {"side": "after", "start": 3, "end": 5}]

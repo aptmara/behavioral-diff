@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .behavior import groups, passed, when_text
+from .declared import SAME_DISPLAY, inactive_text, signature_texts
 from .flowchart import TRUNCATED_NOTE, truncated_same
 
 MAX_ROWS = 200
@@ -83,6 +84,13 @@ def _change_cell(function: dict) -> str:
         lines.append(f"ほか {len(changes) - MAX_CELL_CHANGES}件")
     if function["match"] in _MATCHES:
         lines.insert(0, _MATCHES[function["match"]])
+    signature = signature_texts(function)
+    if signature:
+        old, new = signature
+        lines.insert(1 if function["match"] in _MATCHES else 0,
+                     SAME_DISPLAY if old == new else f"{escape(old)} → {escape(new)}")
+    if inactive_text(function):
+        lines.append(f"図に出ない変更: {_say(inactive_text(function))}")
     return "<br>".join(lines) or "変更あり（式や文の内訳はありません）"
 
 

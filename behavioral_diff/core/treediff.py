@@ -296,27 +296,28 @@ def _in_both_orders(alignment: list, partners: dict) -> list:
     return result
 
 
-def _one_side(trees: Trees, node: Node, side: int, partners: dict) -> dict:
+def _one_side(trees: Trees, node: Node, side: int, partners: dict, matched: list) -> dict:
     """side 0 は削除、1 は追加。移動してきた子は same にする。"""
     children = []
     for child in node.children:
         other = partners.get(id(child))
         if other is None:
-            children.append(_one_side(trees, child, side, partners))
+            children.append(_one_side(trees, child, side, partners, matched))
         else:
             before, after = (other, child) if side == 1 else (child, other)
-            moved = _entry("same", before, after, _diff_children(trees, before, after), slot=child.slot)
+            matched.append((before, after))
+            moved = _entry("same", before, after, _diff_children(trees, before, after, matched), slot=child.slot)
             moved["moved"] = True
             children.append(moved)
     op = "added" if side == 1 else "removed"
     return _entry(op, node if side == 0 else None, node if side == 1 else None, _fold(children))
 
 
-def _diff_children(trees: Trees, before: Node, after: Node) -> list:
-    return _diff_lists(trees, before.children, after.children)
+def _diff_children(trees: Trees, before: Node, after: Node, matched: list) -> list:
+    return _diff_lists(trees, before.children, after.children, matched)
 
 
-def _diff_lists(trees: Trees, before: list[Node], after: list[Node]) -> list:
+def _diff_lists(trees: Trees, before: list[Node], after: list[Node], matched: list) -> list:
     result = []
     for slot in SLOTS:
         a, b = _slot_nodes(before, slot), _slot_nodes(after, slot)
@@ -328,11 +329,12 @@ def _diff_lists(trees: Trees, before: list[Node], after: list[Node]) -> list:
         for old, new in _in_both_orders(alignment, partners):
             if old is not None and new is not None:
                 op = "same" if old.shape == new.shape else "changed"
-                entries.append(_entry(op, old, new, _diff_children(trees, old, new)))
+                matched.append((old, new))
+                entries.append(_entry(op, old, new, _diff_children(trees, old, new, matched)))
             elif old is not None:
-                entries.append(_one_side(trees, old, 0, partners))
+                entries.append(_one_side(trees, old, 0, partners, matched))
             else:
-                entries.append(_one_side(trees, new, 1, partners))
+                entries.append(_one_side(trees, new, 1, partners, matched))
         result.extend(_fold(entries))
     return result
 
@@ -399,12 +401,12 @@ def _fold(entries: list) -> list:
     return result
 
 
-def diff(before: list[Node], after: list[Node]) -> list:
-    """根の節の列どうしを重ねた flow を返す。"""
+def diff(before: list[Node], after: list[Node], matched: list | None = None) -> list:
+    """根の節の列どうしを重ねた flow を返す。matched には、対応した節の組 (旧, 新) を畳む前に集める。"""
     trees = Trees()
     trees.add(before)
     trees.add(after)
-    return _diff_lists(trees, before, after)
+    return _diff_lists(trees, before, after, [] if matched is None else matched)
 
 
 def has_change(flow: list) -> bool:

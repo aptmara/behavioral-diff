@@ -25,6 +25,7 @@ MAX_RESPONSE = 20 * 1024 * 1024
 MAX_PAGES = 100
 MAX_FUNCTIONS = 2_000
 MAX_NODES = 200_000
+MAX_INACTIVE = 10_000
 ATTEMPTS = 4
 MAX_WAIT = 20
 TIMEOUT = 60
@@ -215,7 +216,7 @@ def check_report(report, head_sha: str) -> None:
     _need(isinstance(report.get("functions"), list), "functions")
     if len(report["functions"]) > MAX_FUNCTIONS:
         raise TooLarge
-    total = [0]
+    total, inactive = [0], 0
     for function in report["functions"]:
         _need(isinstance(function, dict)
               and all(isinstance(function.get(k), str) for k in ("id", "short_name", "match")), "functions")
@@ -223,6 +224,16 @@ def check_report(report, head_sha: str) -> None:
             where = function.get(side)
             _need(where is None or (isinstance(where, dict) and isinstance(where.get("path"), str)), "path")
         _need(isinstance(function.get("flow"), list) and isinstance(function.get("changes"), list), "functions")
+        # 以下は古い report.json にはない
+        _need(all(isinstance(function.get(k), (str, type(None)))
+                  for k in ("before_display", "after_display", "before_returns", "after_returns")), "signature")
+        hidden = function.get("inactive_changes", [])
+        _need(isinstance(hidden, list), "inactive_changes")
+        inactive += len(hidden)
+        if inactive > MAX_INACTIVE:
+            raise TooLarge
+        _need(all(isinstance(c, dict) and c.get("side") in ("before", "after") and _is_int(c.get("start"))
+                  and _is_int(c.get("end")) and c["start"] <= c["end"] for c in hidden), "inactive_changes")
         for node in function["flow"]:
             _check_node(node, total)
         for change in function["changes"]:

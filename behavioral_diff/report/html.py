@@ -8,6 +8,7 @@ from html import escape
 from pathlib import Path
 
 from .behavior import groups, passed, when_text
+from .declared import SAME_DISPLAY, inactive_text, signature_texts
 from .flowchart import views
 
 MATCH = {"added": ("new", "新規関数"), "removed": ("gone", "削除した関数"), "ambiguous": ("mod", "対応が曖昧")}
@@ -292,11 +293,13 @@ def _panel(f: dict, r: dict) -> str:
         old = sum("write" in a["before"] and "write" not in a["after"] for a in s["state_accesses"])
         chips += [f"書き込む{state} +{new}"] if new else []
         chips += [f"書き込む{state} −{old}"] if old else []
-    signature = ""
-    if f.get("before_display") and f.get("after_display") and f["before_display"] != f["after_display"]:
-        signature = f'<p class="sig"><del>{e(f["before_display"])}</del><br><ins>{e(f["after_display"])}</ins></p>'
-    elif f["match"] == "signature_changed":
-        signature = '<p class="sig">引数や戻り値の型が変わっています。</p>'
+    signature, texts = "", signature_texts(f)
+    if texts and texts[0] != texts[1]:
+        signature = f'<p class="sig"><del>{e(texts[0])}</del><br><ins>{e(texts[1])}</ins></p>'
+    elif texts:
+        signature = f'<p class="sig">{SAME_DISPLAY}</p>'
+    hidden = inactive_text(f)
+    hidden = f'<p class="sub">この図に出ていない変更: {_say(hidden)}</p>' if hidden else ""
     flow = (_flow(f) if f["flow"] else '<p class="empty">処理の中身に差はありません。</p>') \
         if "paths" in caps else '<p class="empty">処理の流れは現在は未対応です。</p>'
     return (f'<article class="panel" id="{e(f["id"])}" tabindex="-1"><h3>{_breakable(f["label"])}{_badge(f)}</h3>'
@@ -305,7 +308,7 @@ def _panel(f: dict, r: dict) -> str:
             f'{_candidates(f, caps)}'
             f'<h4>処理の流れ</h4><ul class="legend flowkey"><li><i class="added"></i>追加</li><li><i class="removed"></i>削除</li>'
             f'<li><i class="changed"></i>変更</li><li><i class="same"></i>既存の処理（変更なし）</li></ul>'
-            f'{flow}'
+            f'{flow}{hidden}'
             f"{_accesses(f, caps, labels)}</article>")
 
 

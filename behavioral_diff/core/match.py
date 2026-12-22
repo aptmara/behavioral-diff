@@ -21,6 +21,7 @@ class Record:
     contexts: dict = field(default_factory=dict)  # 版をまたいで同じ単位を指す名前 -> 構成の identity
     instances: set = field(default_factory=set)  # (単位の key, context, identity)
     configs: list = field(default_factory=list)  # [(identity, fields)]
+    inactive: dict = field(default_factory=dict)  # context -> (関数の開始行, [Inactive])
     accesses: set = field(default_factory=set)  # (name, mode)
     unresolved: dict = field(default_factory=dict)  # (text, reason) -> line
 
@@ -45,6 +46,7 @@ def aggregate(instances) -> list[Record]:
         record.units.add(unit_key)
         record.contexts[context] = identity
         record.instances.add((unit_key, context, identity))
+        record.inactive[context] = (function.start, function.inactive)
         if all(identity != existing for existing, _ in record.configs):
             record.configs.append((identity, config_fields))
         record.accesses.update((a.name, a.mode) for a in function.accesses)

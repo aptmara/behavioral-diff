@@ -567,3 +567,54 @@ def test_file_macro_does_not_depend_on_how_the_header_is_included(tmp_path):
         (tmp_path / name / "src" / source).parent.mkdir(parents=True)
         shapes.append(shape_of(analyze(tmp_path / name, f'#include "{include}"\n', source, files={"log.h": header})))
     assert shapes[0] and all(s == shapes[0] for s in shapes)
+
+
+def inactive_lines(result, name="f"):
+    return [(i["start"], i["end"]) for i in function(result, name).get("inactive", [])]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_inactive_parts_and_directives_have_exact_lines(tmp_path, newline):
+    lines = ["// 日本語のコメント", "int f(int a) {", "  const char *s = \"#if 0\";  // #endif", "#ifdef FOO",
+             "  a += 1;  // 日本語", "#else", "  a += 2;", "  #  endif", "#if defined(BAR) || \\", "    1",
+             "  /* 日本語", "#else", "  */ a += 3;", "#endif", "  return a + s[0];", "}", ""]
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.cpp").write_bytes(newline.join(lines).encode("utf-8"))
+    make = [{"directory": str(tmp_path), "file": str(tmp_path / "src" / "a.cpp"),
+             "arguments": ["clang-cl", "/std:c++20", "/c", str(tmp_path / "src" / "a.cpp")]}]
+    (tmp_path / "compile_commands.json").write_text(json.dumps(make), encoding="utf-8")
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"compile_commands": str(tmp_path / "compile_commands.json")}), encoding="utf-8")
+    proj = project.Project.load(str(tmp_path), str(tmp_path / "settings.json"))
+    result = extract.run(proj, {"units": ["U1"], "files": []}, 1)
+    assert inactive_lines(result) == [(4, 6), (8, 8), (9, 9), (14, 14)]
+
+
+def test_active_ifdef_adds_only_directive_lines(tmp_path):
+    code = "int f() {\n  int a = 0;\n@@  return a;\n}\n"
+    before, after = pair(tmp_path, code, "", "#ifndef FOO\n  a = 1;\n#endif\n", name="a.cpp")
+    assert inactive_lines(before) == [] and "inactive" not in function(before, "f")
+    assert inactive_lines(after) == [(3, 3), (5, 5)]
+
+
+def test_returns_are_shown_except_for_constructors(tmp_path):
+    code = ("struct S { S() {} ~S() {} template<class T> S(T) {} long g() { return 1; } };\n"
+            "template<class T> struct U { U() {} T g() { return T(); } };\n")
+    result = analyze(tmp_path, code, name="a.cpp")
+    assert sorted((f["name"], f.get("returns")) for f in result["functions"]) == sorted(
+        [("S", None), ("~S", None), ("S", None), ("g", "long"), ("U<T>", None), ("g", "T")])
+
+
+def test_every_directive_in_a_function_is_reported(tmp_path):
+    code = ("int g();\nint f() {\n#pragma warning(disable:4100)\n#define A 1\n  int a = A;\n#\n#undef A\n"
+            "#line 100\n  _Pragma(\"once\") return a;\n}\n")
+    result = analyze(tmp_path, code, name="a.cpp")
+    assert inactive_lines(result) == [(3, 3), (4, 4), (7, 7), (8, 8)]
+
+
+def test_header_read_twice_keeps_directives_in_the_function(tmp_path):
+    header = ("#ifndef H\n#define H\ninline int f() {\n  int a = 0;\n#ifndef S\n  a = 1;\n#endif\n"
+              "  return a;\n}\n#endif\n")
+    result = analyze(tmp_path, '#include "h.h"\n#include "h.h"\nint m() { return f(); }\n', name="a.cpp",
+                     files={"h.h": header})
+    assert inactive_lines(result) == [(5, 5), (7, 7)]

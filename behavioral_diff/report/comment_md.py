@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 
 from .behavior import groups, passed, when_text
+from .declared import SAME_DISPLAY, inactive_text, signature_texts
+from .flowchart import TRUNCATED_NOTE, truncated_same
 from .mermaid import MAX_CELLS, change_map, changes_flow, flow_chart
 from .summary_md import empty_text, escape, has_missing
 
@@ -25,6 +27,7 @@ MAX_TEXT = 300
 MAX_UNCHECKED = 20
 MAX_UNCHECKED_TEXT = 120
 MAX_UNCHECKED_LENGTH = 15_000
+MAX_TARGETS = 20  # 1つの内容で載せる対象
 MAX_CHARTS = 8
 MAX_OPEN_CHARTS = 2
 MAX_OPEN_CHART_LENGTH = 3_000  # これより長い図は折りたたむ
@@ -33,6 +36,9 @@ MAX_CHARTS_LENGTH = 30_000
 MIN_CHARTS_LENGTH = 10_000  # 動作差分の表が長くても、図に残す分
 MAX_MAP_LENGTH = 10_000
 CHART_TEXT = 8_000  # 図の節で、図以外の文が使う長さの上限
+MAX_NOTES = 30  # シグネチャや無効な部分の一覧の行数
+MAX_NOTES_LENGTH = 8_000
+MAX_OPEN_SIGNATURES = 3
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
@@ -121,9 +127,66 @@ def _names(functions: list) -> str:
     return f"{len(functions)}関数（{names}{' など' if len(functions) > MAX_UNITS else ''}）"
 
 
+def _capped(rows) -> tuple[list, int]:
+    """行の数と長さを抑える。戻り値は (載せる行, 載せない行の数)。"""
+    shown, used, rows = [], 0, list(rows)
+    for row in rows[:MAX_NOTES]:
+        if used + len(row) > MAX_NOTES_LENGTH:
+            break
+        used += len(row) + 1
+        shown.append(row)
+    return shown, len(rows) - len(shown)
+
+
+def _signatures(functions: list) -> list:
+    """宣言が変わった関数の表。"""
+    rows = []
+    for function in functions:
+        texts = signature_texts(function)
+        if function["match"] != "signature_changed" or not texts:
+            continue
+        old, new = texts
+        cells = [_text(old), _text(new) if old != new else SAME_DISPLAY]
+        if old != new and truncated_same(*cells):
+            cells[1] += TRUNCATED_NOTE
+        rows.append(f"| {_text(function['short_name'], MAX_UNCHECKED_TEXT)} | {' | '.join(cells)} |")
+    if not rows:
+        return []
+    shown, hidden = _capped(rows)
+    table = ["| 関数 | 変更前 | 変更後 |", "|---|---|---|", *shown, ""]
+    if hidden:
+        table += [f"ほか{hidden}件", ""]
+    title = "宣言が変わった関数"
+    if len(rows) <= MAX_OPEN_SIGNATURES:
+        return [f"#### {title}", "", *table]
+    return ["<details>", f"<summary>{title} {len(rows)}件</summary>", "", *table, "</details>", ""]
+
+
+def _inactive_say(function: dict) -> str:
+    """_say は <code> の後ろの空白を落とすので、この文では戻す。"""
+    return _say(inactive_text(function)).replace("</code>など", "</code> など")
+
+
+def _inactive_note(function: dict) -> str:
+    return f"この図に出ていない変更: {_inactive_say(function)}" if inactive_text(function) else ""
+
+
+def _inactive_list(functions: list) -> list:
+    """図の下に書けなかった関数の、プリプロセッサの行や無効な部分の変更。"""
+    rows = [f"- {_text(f['short_name'], MAX_UNCHECKED_TEXT)}: {_inactive_say(f)}"
+            for f in functions if inactive_text(f)]
+    if not rows:
+        return []
+    shown, hidden = _capped(rows)
+    out = ["図に出ないプリプロセッサの行か、無効な部分の変更がある関数", "", *shown]
+    if hidden:
+        out += ["", f"ほか{hidden}件"]
+    return out + [""]
+
+
 def _charts(functions: list, room: int) -> list:
     """関数ごとのフローチャート。描けなかった関数も名前を出す。"""
-    shown, folded, missing, still = [], [], [], []
+    shown, folded, missing, still, noted = [], [], [], [], set()
     targets = [f for f in functions if not _one_sided(f)]
     for function in targets:
         if not changes_flow(function["flow"]):
@@ -133,11 +196,14 @@ def _charts(functions: list, room: int) -> list:
             missing.append(function)
             continue
         chart = flow_chart(function["flow"])
-        if chart is None or len(chart) > room:
+        note = _inactive_note(function)
+        if chart is None or len(chart) + len(note) > room:
             missing.append(function)
             continue
-        room -= len(chart)
-        block = [f"**{_text(function['short_name'], MAX_UNCHECKED_TEXT)}**", "", chart, ""]
+        room -= len(chart) + len(note)
+        block = [f"**{_text(function['short_name'], MAX_UNCHECKED_TEXT)}**", "",
+                 *([note, ""] if note else []), chart, ""]
+        noted.add(id(function))  # report の id は信頼しない
         (shown if len(shown) < MAX_OPEN_CHARTS and len(chart) <= MAX_OPEN_CHART_LENGTH else folded).append(block)
     if not targets:
         return []
@@ -153,7 +219,8 @@ def _charts(functions: list, room: int) -> list:
         out += [f"図が大きいか数が多いため、{_names(missing)}のフローチャートは詳しいレポートにだけあります。", ""]
     if still:
         out += [f"{_names(still)}は、処理の流れに差がないため図がありません（宣言などの変更）。", ""]
-    return out
+    out += _inactive_list([f for f in targets if id(f) not in noted])
+    return out + _signatures(targets)
 
 
 NO_MAP = ["長さの都合で、変更マップを省略しています。詳しいレポートを確認してください。", ""]
@@ -188,6 +255,7 @@ def _listed(functions: list) -> list:
         for function in found[:MAX_LISTED]:
             path = (function.get(side) or {}).get("path", "")
             row = f"- {_text(function['short_name'], MAX_UNCHECKED_TEXT)}（{_text(path, MAX_UNCHECKED_TEXT)}）"
+            row += f" — 図に出ない変更: {_inactive_say(function)}" if inactive_text(function) else ""
             if used + len(row) > MAX_LIST_LENGTH:
                 break
             used += len(row) + 1
@@ -210,21 +278,47 @@ def _unchanged_text(report: dict) -> str:
     return f"{scope}既存の関数に変更はありません。{numbers}"
 
 
+def _target(warning: dict) -> str:
+    path, detail = (_text(warning.get(k) or "", MAX_UNCHECKED_TEXT) for k in ("path", "detail"))
+    return f"{path}（{detail}）" if path and detail else path or detail
+
+
 def _unchecked(warnings: list) -> list:
+    """同じ内容の警告は1行にまとめる。長さが足りなければ、対象を減らして内容の行を残す。"""
     if not warnings:
         return []
-    rows: list = []
+    grouped: dict = {}  # message -> 警告。最初に出た順
+    for warning in warnings:
+        grouped.setdefault(warning["message"], []).append(warning)
+    kinds: list = []  # [内容, 件数, 対象の候補, 載せる対象]
     used = 0
-    for warning in warnings[:MAX_UNCHECKED]:
-        cells = (_text(warning.get(k) or "", MAX_UNCHECKED_TEXT) for k in ("message", "path", "detail"))
-        row = f"| {' | '.join(cells)} |"
-        if used + len(row) > MAX_UNCHECKED_LENGTH:
+    for message, found in list(grouped.items())[:MAX_UNCHECKED]:
+        name = _text(message, MAX_UNCHECKED_TEXT)
+        used += len(f"| {name} | {len(found)} | ほか{len(found)}件 |") + 1
+        if used > MAX_UNCHECKED_LENGTH:
             break
-        used += len(row) + 1
-        rows.append(row)
-    out = ["<details>", "<summary>未確認の範囲の一覧</summary>", "", "| 種類 | パス | 理由 |", "|---|---|---|", *rows]
-    if len(warnings) > len(rows):
-        out += ["", f"ほか{len(warnings) - len(rows)}件"]
+        targets = []
+        for warning in found:
+            if len(targets) == MAX_TARGETS + 1:  # 「ほか」の件数は、残りの警告の数から出す
+                break
+            target = _target(warning)
+            if target:
+                targets.append(target)
+        total = sum(1 for w in found if w.get("path") or w.get("detail"))
+        kinds.append((name, len(found), targets[:MAX_TARGETS], total, []))
+    for index in range(MAX_TARGETS):  # 1件ずつ順に配り、余った長さはほかの内容に回る
+        for _, _, targets, _, shown in kinds:
+            if index < len(targets) and len(shown) == index and used + len(targets[index]) + 4 <= MAX_UNCHECKED_LENGTH:
+                used += len(targets[index]) + 4
+                shown.append(targets[index])
+    rows = []
+    for name, count, _, total, shown in kinds:
+        rest = [f"ほか{total - len(shown)}件"] if total > len(shown) else []
+        rows.append(f"| {name} | {count} | {'<br>'.join(shown + rest)} |")
+    out = ["<details>", "<summary>未確認の範囲の一覧</summary>", "", "| 内容 | 件数 | 対象 |", "|---|---|---|", *rows]
+    hidden = list(grouped.values())[len(kinds):]
+    if hidden:
+        out += ["", f"ほか{len(hidden)}種類 {sum(map(len, hidden))}件"]
     return out + ["", "</details>", ""]
 
 
@@ -281,8 +375,12 @@ def render_comment(report: dict, run_url: str) -> str:
     else:
         room = MAX_LENGTH - _length(head + listed + unchecked + footer)
         room -= _length(NO_MAP)
+        # 一覧は図の長さに数えないので、先に空けておく
+        targets = [f for f in functions if not _one_sided(f)]
+        notes = _length(_signatures(targets)) + (MAX_NOTES_LENGTH + 200 if _inactive_list(targets) else 0)
+        room -= notes
         few = _charts(functions, min(MIN_CHARTS_LENGTH, room // 2))
-        table = _behavior(functions, room - _length(few))
+        table = _behavior(functions, room - _length(few) + notes)
         # 表に使わなかった分を図に回す。図の前後の文の分も空けておく
         spare = min(MAX_CHARTS_LENGTH, room - _length(table) - CHART_TEXT)
         body = (_charts(functions, spare) if spare > MIN_CHARTS_LENGTH else few) + table

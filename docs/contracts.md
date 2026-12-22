@@ -59,6 +59,7 @@ python -m behavioral_diff.comment
 - 同じブランチの PR が複数あるとき、取り消し・時間切れのときは、結果を出さず短い通知にする。`skipped`、`action_required`、`neutral`、`stale` は何もしない。
 - 関数が2,000件、flow の節が200,000件を超える場合は、件数とリンクだけにする。
 - コメントは、先頭が `<!-- behavioral-diff -->` で `github-actions[bot]` が書いた最後のものを更新する。本文は60,000文字以内。
+- 未確認の範囲の一覧は、同じ `message` の警告を1行にまとめ、件数と対象（`path（detail）`、1行20件まで）を出す。長さが足りなければ対象を減らし、入らない内容は「ほかN種類 M件」にする。件数は省かない。
 - 図は Mermaid で書く。変更マップ（ファイルごと、2関数以上のとき）と、変更した関数のフローチャート（最大8件）を載せる。変更のない処理は1つにまとめ、変更は省かない。箱が45個を超えるなど描ききれない関数は、名前を出して詳しいレポートに任せる。ラベルの記号はすべて文字コードにする。
 - 終了値は `0`（投稿、または何もしない）、`1`（権限不足や API の失敗）。
 
@@ -97,7 +98,8 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
   "functions": [{
     "key":"opaque", "scope":"game::Player", "name":"CanJump", "display":"game::Player::CanJump(int, bool)",
     "unit":"U1", "range":{"path":"src/a.cpp","start":27,"end":40}, "signature_shape":"hash",
-    "tokens":"hash",
+    "tokens":"hash", "returns":"bool",
+    "inactive": [{"start":31,"end":35,"shape":"hash"}],
     "nodes": [],
     "accesses":[{"name":"Player::stamina","mode":"read","line":28}],
     "unresolved":[{"text":"Fill(&m_x)","line":30,"reason":"address_passed"}]
@@ -107,6 +109,9 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 ```
 
 - `status` は `ok` か `failed`。`failed` の単位の `functions` と `files` は出さない。`diagnostics` は `{"path","line","message"}`。
+- `files` には、要求されたファイルのうちその単位が実際に読み込んだものだけを返す（主ファイルを含む）。核はこれで、変更ファイルの中身を解析できたかを判定する。`plan` の `inputs` は文字上の `#include` をたどったものでよく、判定には使わない。
+- `returns` は任意の文字列で、戻り値の型の表示。コンストラクタとデストラクタには出さない。
+- `inactive` は任意の一覧で、`{"start":行,"end":行,"shape":ハッシュ}`。関数の範囲内で始まる、今の構成で無効な領域（`shape` はその字句列のハッシュ）と、その領域に含まれない前処理の指示行（行頭の `#` で始まるすべての指示。`#if`、`#pragma`、`#define`、`#include` など。`#` だけの空の指示と `_Pragma` は除く）を出す。指示行は1行に1件で、`start` と `end` は指示の最初の行（行の継続があっても同じ値）。無効な領域は指示行で囲まれるので、`end` は `start` より大きい。
 - 同じヘッダーの関数は、使った単位ごとに重複して出してよい。集約は核が行う。
 - `mode` は `read`、`write`、`readwrite`。
 - `tokens` は任意の文字列で、関数の範囲の字句列のハッシュ（空白とコメントは含まない）。新旧で対応した関数のシグネチャと flow に差がなく、両方に `tokens` があって値が違うときは「変更なし」にせず、`unclassified_changed` の警告を出す。
@@ -176,6 +181,8 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
 ```
 
 - `before_display`・`after_display`: 新旧それぞれの表示名。ない側は null。
+- `before_returns`・`after_returns`: 新旧それぞれの戻り値の型の表示。ない側と、アダプタが `returns` を出さない関数は null。
+- `inactive_changes`: `{"side":"before"|"after","start":行,"end":行}` の一覧。`inactive` の `shape` の列を新旧で順に組にし、相手にないものと、順序や前後の文との位置関係が変わったものを載せる。相手がある項目でも、対応した文との前後関係（項目の開始行が、文の開始行・終了行の前か後か）が変わったものは新旧の両方を載せる。比較は新旧に共通する解析単位ごとに行って和をとる（共通の単位がなければ代表の関数どうし）。新旧の `tokens` が同じ関数は空にする。項目や節が多すぎて比べられない場合は全項目を載せる。同じ側で隣り合う・重なる範囲はまとめる。追加・削除の関数は、ある側の無効な領域をすべて載せる（指示行は除く）。差がなければ空。`changes` の件数には数えない。
 - `files.status`: added、modified、deleted、renamed。
 - `configs`（最上位）: `{id, adapter, before, after}`。`functions.configs` の参照先。
 - `unresolved_accesses` の要素は、どちらの版にあるかを `side`（`before`・`after` の配列）で持つ。
@@ -184,8 +191,9 @@ plan の `facts_schema`、`adapter`、`capabilities`、`labels`、`configs` に�
   - `outside_changed`: 関数外、または今の構成で無効な部分（C++の無効な `#if` 側など）の変更。追加・削除されたファイルは、ある側の `outside_shape` があれば出す。
   - `outside_unknown`: 新旧にパスがあるのに `outside_shape` が片方にしかなく、関数外を比較できない。解析の失敗を示したファイルには重ねない。
   - `input_unchecked`: 選んだ単位の `inputs` に、新旧で内容が違うか片方の版にしかないパスがあり、`files` にも他の警告にも現れない（Git の差分に出ない作業ツリーの変更、対象外の拡張子、生成ヘッダーなど）。内容が同じ改名は除く。件数が多くても種類ごとに1件にまとめる。`path` は1件のときだけ。
+  - `unresolved_file`: 変更ファイルを使う解析単位が見つからない。また、解析できた単位の `inputs` には新旧どちらかのパスがあるのに、どちらの版の `files` にも現れない（無効な `#ifdef` の中でだけ include されるヘッダーなど）。変更前か変更後の全体が解析できない場合と、そのファイルを入力に持つ単位がすべて失敗した場合は、この警告を重ねない。`files[].analyzed` は、存在する版のすべてで `files` に現れる場合だけ true。
   - `unit_one_sided`: ファイルは両版にあるのに、片方の版の plan にしか解析単位がない。その単位だけから来た関数は追加・削除に数えない。版ごとに1件にまとめる。
-  - `unclassified_changed`: 関数内に分類できない変更がある（`tokens` の項）。`path` は変更後、`detail` は関数の `display`。同じ関数は1件。その関数は `summary.unchanged` と `unchanged_functions` に含めず、`summary.unclassified` と `files[].unclassified_functions` に入れる。別の構成で変更した関数に数えたものも、この件数に含むことがある。
+  - `unclassified_changed`: 関数内に分類できない変更がある（`tokens` の項）。`path` は変更後、`detail` は関数の `display`。同じ関数は1件。その関数は `summary.unchanged` と `unchanged_functions` に含めず、`summary.unclassified` と `files[].unclassified_functions` に入れる。別の構成で変更した関数に数えたものも、この件数に含むことがある。`inactive_changes` が空でない場合は、`message` をプリプロセッサの行か無効な部分の変更の文にする。
 - 改名された解析単位（Git の改名で `key` が変わったもの）は、新旧で同じ単位として失敗の判定と件数に使う。
 - 同じ `key` の関数が複数の構成にある場合は、同じ解析単位の中で、構成の `identity` が一致するもの、内容が完全に一致するもの、順番、の優先で組にする。
 - `changes.kind`: `<節のkind>_<added|removed|changed>`。`context` は変更点を囲む条件の文を外側から並べる。slot が `lambda` の子には、親の条件を `context` に足さない。追加・削除は最上位の節だけを1件とし、`"descendants"` に子孫の追加・削除された文の数を付ける（`moved` の文は数えない）。囲まれた、または囲みが外れた既存の文の数は `"moved"` に付ける。

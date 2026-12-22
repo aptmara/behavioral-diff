@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 from . import treediff
 from .changes import build_changes
@@ -13,6 +14,9 @@ from .select import Selection, contexts, supported
 from .structure import build_structure
 
 PATH_KINDS = frozenset({"condition", "loop", "switch", "case", "exit", "try"})
+# inactive の比較量がこれを超える関数は、比べずに全項目を変更扱いにする
+MAX_ITEM_PAIRS = 1_000_000  # 旧の項目数 × 新の項目数
+MAX_POSITION_CHECKS = 4_000_000  # 組になった項目数 × 対応した節の数
 
 
 @dataclass
@@ -163,14 +167,60 @@ def _analyzed(before: _Side, after: _Side, item: ChangedFile) -> bool:
     if before.error or after.error:  # 片方の版がなければ、追加・削除のファイルでも比較はできていない
         return False
 
-    def covered(side: _Side, path: str) -> bool:
-        if side.plan is None:
-            return False
-        if any(path in u.inputs and u.key in side.ok and u.id in side.selected for u in side.plan.units.values()):
-            return True
-        return bool(side.extract) and any(f.path == path for f in side.extract.files)
+    def covered(side: _Side, path: str) -> bool:  # plan の inputs は文字上の #include なので使わない
+        return side.extract is not None and any(f.path == path for f in side.extract.files)
 
     return all(covered(side, path) for side, path in ((before, item.old_path), (after, item.new_path)) if path)
+
+
+def _match_items(old: list, new: list) -> list:
+    """shape の列を、順序を保って組にする。順序が入れ替わった項目は組にしない（変更として示す）。"""
+    if old == new:
+        return [(n, n) for n in range(len(old))]
+    if len(old) * len(new) > MAX_ITEM_PAIRS:
+        return []
+    return [(i + k, j + k) for i, j, size in SequenceMatcher(None, old, new, autojunk=False).get_matching_blocks()
+            for k in range(size)]
+
+
+def _moved(a, a_shift: int, b, b_shift: int, matched: list) -> bool:
+    """対応した文との前後関係が変わったか。shift は、節の行と項目の行の基準をそろえる。"""
+    i, j = a.start + a_shift, b.start + b_shift
+    return any((x.line < i) != (y.line < j) or (x.end_line < i) != (y.end_line < j) for x, y in matched)
+
+
+def _inactive_changes(before, after, matched: list) -> list[dict]:
+    """新旧で違う inactive の行の範囲。共通の構成（単位）ごとに比べた結果の和。
+
+    追加・削除の関数は、指示行を除く無効な領域すべて。
+    """
+    found: set = set()  # (side, start, end)
+    if before and after:
+        old, new = before.function, after.function
+        if old.tokens is not None and old.tokens == new.tokens:  # ソースが同じなら、違いは構成だけ
+            return []
+        common = sorted(before.inactive.keys() & after.inactive.keys())
+        sides = [(before.inactive[c], after.inactive[c]) for c in common] \
+            or [((old.start, old.inactive), (new.start, new.inactive))]
+        for (a_start, a), (b_start, b) in sides:
+            pairs = _match_items([i.shape for i in a], [i.shape for i in b])
+            if len(pairs) * len(matched) > MAX_POSITION_CHECKS:
+                pairs = []
+            kept = [(i, j) for i, j in pairs
+                    if not _moved(a[i], old.start - a_start, b[j], new.start - b_start, matched)]
+            for side, items, same in (("before", a, {i for i, _ in kept}), ("after", b, {j for _, j in kept})):
+                found.update((side, item.start, item.end) for n, item in enumerate(items) if n not in same)
+    else:
+        record, side = (before, "before") if before else (after, "after")
+        found.update((side, item.start, item.end) for _, items in record.inactive.values()
+                     for item in items if item.end > item.start)
+    result: list = []
+    for side, start, end in sorted(found, key=lambda f: (f[0] != "before", f[1], f[2])):
+        if result and result[-1]["side"] == side and start <= result[-1]["end"] + 1:
+            result[-1]["end"] = max(result[-1]["end"], end)
+        else:
+            result.append({"side": side, "start": start, "end": end})
+    return result
 
 
 def _location(record) -> dict | None:
@@ -197,6 +247,10 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
     changed_keys: set[tuple] = set()
     unclassified: dict[tuple, dict] = {}
     outside_unknown: set[str] = set()
+    inactive_hidden: set[tuple] = set()  # 分類できない変更のうち、無効な部分が違うもの
+    unread: set[str] = set()  # 解析できた版では読み込まれなかったかもしれない変更ファイル
+    read_before: set[str] = set()
+    read_after: set[str] = set()
     explained: set[str] = set()  # 解析の失敗などを別の警告で示したパス
     failed_inputs: set[str] = set()
     compared_inputs: set[str] = set()  # 解析できた単位が持つ入力
@@ -276,6 +330,10 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
         inputs_different |= different
         inputs_one_sided |= one_sided
 
+        for side, read in ((before, read_before), (after, read_after)):
+            if side.extract:
+                read.update(f.path for f in side.extract.files)
+
         pairs = match(aggregate(_instances(before)), aggregate(_instances(after)), failed_before, failed_after)
         added_paths = {f.new_path for f in changed_files if f.old_path is None}
         deleted_paths = {f.old_path for f in changed_files if f.new_path is None}
@@ -284,13 +342,16 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
                 continue
             if pair.after is None and pair.before.units <= only_old and pair.before.function.path not in deleted_paths:
                 continue
-            record = _function_record(pair, name, capabilities, added_lines, removed_lines, config_table)
+            record, inactive = _function_record(pair, name, capabilities, added_lines, removed_lines, config_table)
             if record is None:
                 old, function = pair.before.function, pair.after.function
                 hidden = old.tokens is not None and function.tokens is not None and old.tokens != function.tokens
-                (unclassified if hidden else unchanged).setdefault((name, function.path, function.key), {
+                identity = (name, function.path, function.key)
+                (unclassified if hidden else unchanged).setdefault(identity, {
                     "display": function.display, "short_name": short_name(function.scope, function.name),
                     "line": function.start})
+                if hidden and inactive:
+                    inactive_hidden.add(identity)
             else:
                 functions.append(record)
                 if pair.after:
@@ -300,6 +361,8 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
             if not (supported(item.old_path, run.extensions) or supported(item.new_path, run.extensions)):
                 continue
             analyzed[item.path] = _analyzed(before, after, item)
+            if not (before.error or after.error or item.path in run.selection.unresolved_files):
+                unread.add(item.path)
             result = _outside(before, after, item.old_path, item.new_path)
             if result == "changed":
                 outside.add(item.path)
@@ -312,13 +375,20 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
             warn("config_changed", None, "コンパイル条件などの構成が変わりました",
                  f"影響する解析単位: {len(change['units'])}件（{', '.join(change['units'][:5])}）")
 
+    for item in changed_files:
+        if (item.path in unread and item.old_path not in read_before and item.new_path not in read_after
+                and {item.old_path, item.new_path} & compared_inputs):
+            warn("unresolved_file", item.path,
+                 "解析できた範囲ではこの変更ファイルが読み込まれておらず、中身を解析していません")
     for path in sorted(outside):
         warn("outside_changed", path, "関数外、または今の構成で無効な部分に、中身を解析していない変更があります")
     for item in changed_files:
         if item.path in outside_unknown and not {item.old_path, item.new_path} & explained:
             warn("outside_unknown", item.path, "片方の版の情報がないため、関数外を比較できませんでした")
-    for (_, path, _), value in sorted(unclassified.items()):
-        warn("unclassified_changed", path, "関数内に分類できない変更があります", value["display"])
+    for identity, value in sorted(unclassified.items()):
+        message = ("関数内の、プリプロセッサの行（#ifdef など）か、今の構成で無効な部分に変更があります" if identity in inactive_hidden
+                   else "関数内に分類できない変更があります")
+        warn("unclassified_changed", identity[1], message, value["display"])
     unsupported = sorted(f.path for f in changed_files
                          if supported(f.path, source_extensions) and not supported(f.path, extensions))
     if unsupported:
@@ -398,14 +468,16 @@ def build_report(runs: list[AdapterRun], changed_files: list[ChangedFile], compa
 
 
 def _function_record(pair: Pair, adapter: str, capabilities: list, added_lines: dict, removed_lines: dict,
-                     config_table: dict) -> dict | None:
-    """変更がなければ None。"""
+                     config_table: dict) -> tuple[dict | None, list]:
+    """(関数のレコード, inactive_changes)。変更がなければレコードは None。"""
     before, after = pair.before, pair.after
     old = before.function if before else None
     new = after.function if after else None
-    flow = treediff.diff(old.roots if old else [], new.roots if new else [])
+    matched: list = []
+    flow = treediff.diff(old.roots if old else [], new.roots if new else [], matched)
+    inactive = _inactive_changes(before, after, matched)
     if old and new and old.signature_shape == new.signature_shape and not treediff.has_change(flow):
-        return None
+        return None, inactive
 
     changes = []
     if "statements" in capabilities:
@@ -430,12 +502,15 @@ def _function_record(pair: Pair, adapter: str, capabilities: list, added_lines: 
                 configs.append(entry["id"])
 
     main = new or old
-    return {
+    record = {
         "id": "", "adapter": adapter, "display": main.display, "short_name": short_name(main.scope, main.name),
         "before_display": old.display if old else None, "after_display": new.display if new else None,
+        "before_returns": old.returns if old else None, "after_returns": new.returns if new else None,
+        "inactive_changes": inactive,
         "match": pair.match, "status": "static_only", "reason": "execution_not_enabled",
         "before": _location(before), "after": _location(after),
         "configs": sorted(configs), "changes": changes, "flow": flow,
         "structure": build_structure(before, after, added_lines, removed_lines, "state_accesses" in capabilities),
         "observations": [],
     }
+    return record, inactive

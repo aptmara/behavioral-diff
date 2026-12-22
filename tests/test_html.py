@@ -7,7 +7,7 @@ import re
 import pytest
 
 from behavioral_diff.core import facts, treediff
-from behavioral_diff.report import flowchart
+from behavioral_diff.report import flowchart, html, summary_md
 from support import flatten, node
 
 
@@ -154,3 +154,22 @@ def test_operators_are_not_split_across_lines():
         lines = ["".join(t for t, _ in line) for line in flowchart._wrap([(text, "")], width)]
         assert "".join(lines).replace(" ", "") == text.replace(" ", "")
         assert not any(line.strip().endswith((" &", " >")) or line.strip() in "&>" for line in lines)
+
+
+def test_signature_and_inactive_changes_are_shown():
+    base = {"id": "F001", "adapter": "x", "display": "S::f()", "label": "S::f", "match": "signature_changed",
+            "before": {"path": "a.cpp", "start": 1, "end": 9}, "after": {"path": "a.cpp", "start": 1, "end": 9},
+            "before_display": "S::f()", "after_display": "S::f()", "before_returns": "int",
+            "after_returns": "long", "changes": [], "flow": [],
+            "structure": {"lines": {"added": 1, "removed": 1}, "branches": {"before": 0, "after": 0},
+                          "state_accesses": [], "unresolved_accesses": []},
+            "inactive_changes": [{"side": "after", "start": 3, "end": 5}]}
+    report = {"adapters": [{"name": "x", "capabilities": ["paths"]}]}
+    page = html._panel(base, report)
+    assert "<del>int S::f()</del>" in page and "<ins>long S::f()</ins>" in page
+    assert "この図に出ていない変更: プリプロセッサの行（<code>#ifdef</code> など）か、今の構成で無効な部分の変更後 3〜5行" in page
+    assert page.index("<h4>処理の流れ</h4>") < page.index("この図に出ていない変更")
+    page = html._panel({**base, "after_returns": "int", "inactive_changes": []}, report)
+    assert "表示名は同じ" in page and "この図に出ていない" not in page
+    cell = summary_md._change_cell(base)
+    assert "シグネチャ変更<br>int S::f() → long S::f()" in cell and "図に出ない変更: " in cell

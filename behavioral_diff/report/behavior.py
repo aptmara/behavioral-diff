@@ -167,7 +167,7 @@ def _function_rows(f: dict) -> list[Row]:
         return rows + [row] if items or not rows or f["match"] == "removed" else rows
     rows = _walk(f, f["flow"], (), 0)
     if not rows:
-        text = "引数や戻り値の型" if f["match"] == "signature_changed" else "関数の内容"
+        text = "関数の宣言" if f["match"] == "signature_changed" else "関数の内容"
         rows = _from_changes(f) or [Row(f, (), [f"{text}が前の形"], [f"{text}を変更"])]
     return rows
 

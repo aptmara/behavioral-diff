@@ -2,7 +2,7 @@
 
 import hashlib
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 
 TOKEN_RE = re.compile(
     rb"""(?P<skip>(?:\s|\\\r?\n)+|//(?:\\\r?\n|[^\n])*|/\*.*?\*/)"""
@@ -12,6 +12,9 @@ TOKEN_RE = re.compile(
     rb"""|[A-Za-z_\x80-\xff][\w\x80-\xff]*"""
     rb"""|>>=|<<=|\.\.\.|->\*|<=>|::|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||\+=|-=|\*=|/=|%=|&=|\|=|\^=|##|.""",
     re.S)
+NEWLINE_RE = re.compile(rb"\r\n|\r|\n")
+# Comments and line continuations do not end a logical line.
+JOINED_RE = re.compile(rb"/\*.*?\*/|//(?:\\\r?\n|[^\n])*|\\\r?\n", re.S)
 MAX_TEXT = 200
 
 
@@ -22,9 +25,32 @@ class Source:
         self.tokens = [(m.start(), m.end(), m[0]) for m in TOKEN_RE.finditer(data, begin)
                        if m.lastgroup != "skip"]
         self.starts = [t[0] for t in self.tokens]
+        self.breaks = [m.end() for m in NEWLINE_RE.finditer(data)]
 
     def slice(self, start, end):
         return self.tokens[bisect_left(self.starts, start):bisect_left(self.starts, end)]
+
+    def line(self, offset):
+        return bisect_right(self.breaks, offset) + 1
+
+    def _starts_line(self, i):
+        if i == 0:
+            return True
+        gap = JOINED_RE.sub(b" ", self.data[self.tokens[i - 1][1]:self.tokens[i][0]])
+        return b"\n" in gap or b"\r" in gap
+
+    def directives(self, start, end):
+        """(offset, tokens of the logical line) of the preprocessor directives that begin in [start, end).
+        The empty directive (a lone #) is left out."""
+        found, count = [], len(self.tokens)
+        for i in range(bisect_left(self.starts, start), bisect_left(self.starts, end)):
+            if (self.tokens[i][2] == b"#" and i + 1 < count and self._starts_line(i)
+                    and not self._starts_line(i + 1)):
+                j = i + 2
+                while j < count and not self._starts_line(j):
+                    j += 1
+                found.append((self.tokens[i][0], self.tokens[i:j]))
+        return found
 
     def text(self, start, end, elided=(), limit=MAX_TEXT):
         """Source text without comments, whitespace runs collapsed to one space.

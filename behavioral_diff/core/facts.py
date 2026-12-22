@@ -127,6 +127,15 @@ class Unresolved:
 
 
 @dataclass
+class Inactive:
+    """今の構成で無効な部分。start と end が同じものは条件付きコンパイルの指示行。"""
+
+    start: int
+    end: int
+    shape: str
+
+
+@dataclass
 class Function:
     key: str
     scope: str
@@ -143,6 +152,8 @@ class Function:
     accesses: list[Access]
     unresolved: list[Unresolved]
     tokens: str | None = None  # 関数範囲の字句列のハッシュ。出さないアダプタは None
+    inactive: list[Inactive] = field(default_factory=list)
+    returns: str | None = None  # 戻り値の型の表示
 
 
 @dataclass
@@ -410,6 +421,14 @@ def _function(item) -> Function:
         unresolved.append(Unresolved(_str(entry.get("text", ""), "unresolved.text"),
                                      _int(entry.get("line", 0), "unresolved.line"),
                                      _str(entry.get("reason", ""), "unresolved.reason")))
+    inactive = []
+    for entry in _list(item.get("inactive", []), f"{where} inactive", MAX_NODES_PER_FUNCTION):
+        entry = _obj(entry, "inactive[]")
+        first = _int(_get(entry, "start", "inactive[]"), "inactive.start")
+        last = _int(_get(entry, "end", "inactive[]"), "inactive.end")
+        if not start <= first <= end or last < first:
+            raise FactsError(f"{where}: inactive の行の範囲が不正です")
+        inactive.append(Inactive(first, last, _str(_get(entry, "shape", "inactive[]"), "inactive.shape")))
     return Function(
         key=_str(_get(item, "key", where), "function.key", empty=False),
         scope=_str(item.get("scope", ""), "function.scope"),
@@ -426,6 +445,8 @@ def _function(item) -> Function:
         accesses=accesses,
         unresolved=unresolved,
         tokens=None if item.get("tokens") is None else _str(item["tokens"], "function.tokens"),
+        inactive=inactive,
+        returns=None if item.get("returns") is None else _str(item["returns"], "function.returns"),
     )
 
 
