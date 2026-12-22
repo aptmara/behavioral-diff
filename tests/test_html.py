@@ -7,17 +7,17 @@ import re
 import pytest
 
 from behavioral_diff.core import facts, treediff
-from behavioral_diff.report import html
+from behavioral_diff.report import flowchart
 from support import flatten, node
 
 
 def rendered(before, after):
     roots = [facts._nodes(flatten(tree), "t")[0] for tree in (before, after)]
-    return html._sequence(treediff.diff(*roots))
+    return flowchart.chart(treediff.diff(*roots))
 
 
 def tails(page):
-    return [t for t in re.findall(r'<div class="tail end">(.*?)</div>', page)]
+    return [t for t in re.findall(r'data-ending="(.*?)"', page) if "抜ける" not in t]
 
 
 def call(text, **extra):
@@ -105,9 +105,10 @@ def test_lambda_in_a_condition_is_not_in_the_yes_branch():
         return [when("any_of(v, {…})", exit_(f"return x > {value}", slot="lambda"), call("A()", slot="then"))]
 
     page = rendered(tree(0), tree(1))
-    lambda_box, _, branches = page.partition('<div class="branches same">')
-    assert "後で呼ばれる処理（ラムダ）" in lambda_box and "return x &gt;" in lambda_box
-    assert "return" not in branches and "A()" in branches
+    lambda_box, _, branch = page.partition(">はい<")
+    assert "後で呼ばれる処理（ラムダ）" in lambda_box and 'class="ending"' in lambda_box
+    assert 'class="ending"' not in branch
+    assert "変更なし（1件省略）" in page or "A()" in page
 
 
 def test_loop_body_is_not_labelled_as_lambda():
@@ -115,10 +116,26 @@ def test_loop_body_is_not_labelled_as_lambda():
         return [block("loop", exit_(f"return x > {value}", slot="lambda"), call("A()"))]
 
     page = rendered(tree(0), tree(1))
-    assert page.index("後で呼ばれる処理") < page.index("繰り返す処理") < page.index("A()")
+    assert page.count("後で呼ばれる処理") == 1 and "繰り返す間" in page
+
+
+def test_each_version_is_shown_without_the_other():
+    flow = treediff.diff(*[facts._nodes(flatten(t), "t")[0] for t in (
+        [when("old", call("A()", slot="then")), call("B()")], [call("A()"), when("new", call("B()", slot="then"))])])
+    after, before = (flowchart.chart(flowchart.project(flow, side)) for side in ("after", "before"))
+    assert ">new<" in after and ">old<" not in after and ">A()<" in after and ">B()<" in after
+    assert ">old<" in before and ">new<" not in before and ">A()<" in before and ">B()<" in before
 
 
 def test_truncated_change_is_marked():
     text = "f(" + "a" * 230
     page = rendered([call(text + "1)", shape="1")], [call(text + "2)", shape="2")])
-    assert "省略された後半が異なります" in page
+    assert "省略された後半が異なります" in re.sub(r"<[^>]+>", "", page)
+
+
+def test_operators_are_not_split_across_lines():
+    text = "ctx.sceneManager && m_nextSceneFactory && a >= b"
+    for width in range(60, 260, 10):
+        lines = ["".join(t for t, _ in line) for line in flowchart._wrap([(text, "")], width)]
+        assert "".join(lines).replace(" ", "") == text.replace(" ", "")
+        assert not any(line.strip().endswith((" &", " >")) or line.strip() in "&>" for line in lines)

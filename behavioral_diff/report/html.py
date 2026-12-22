@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 
+from .flowchart import views
 from .summary_md import TRUNCATED_NOTE, truncated_same
 
 KIND = {"condition": "条件", "loop": "繰り返し", "switch": "分岐", "case": "分岐先", "assign": "代入",
@@ -310,7 +311,7 @@ def _panel(f: dict, r: dict) -> str:
         signature = f'<p class="sig"><del>{e(f["before_display"])}</del><br><ins>{e(f["after_display"])}</ins></p>'
     elif f["match"] == "signature_changed":
         signature = '<p class="sig">引数や戻り値の型が変わっています。</p>'
-    flow = (_sequence(f["flow"]) if f["flow"] else '<p class="empty">処理の中身に差はありません。</p>') \
+    flow = (_flow(f) if f["flow"] else '<p class="empty">処理の中身に差はありません。</p>') \
         if "paths" in caps else '<p class="empty">処理の流れは現在は未対応です。</p>'
     return (f'<article class="panel" id="{e(f["id"])}" tabindex="-1"><h3>{_breakable(f["label"])}{_badge(f)}</h3>'
             f'<p class="sub">{e(f["display"])}<br>{_ranges(f)}</p>{signature}'
@@ -318,7 +319,7 @@ def _panel(f: dict, r: dict) -> str:
             f'{_candidates(f, caps)}'
             f'<h4>処理の流れ</h4><ul class="legend flowkey"><li><i class="added"></i>追加</li><li><i class="removed"></i>削除</li>'
             f'<li><i class="changed"></i>変更</li><li><i class="same"></i>既存の処理（変更なし）</li></ul>'
-            f'<div class="scroll"><div class="flow"><div class="cap">関数の始まり</div>{flow}</div></div>'
+            f'{flow}'
             f"{_accesses(f, caps, labels)}</article>")
 
 
@@ -343,134 +344,15 @@ def _candidates(f: dict, caps: list) -> str:
     return f'<h4>確かめるとよい入力 <small>候補です。まだ実行していません</small></h4><ul class="cands">{"".join(rows)}</ul>'
 
 
-def _size(n: dict) -> int:
-    """変更後の版にある文の数。"""
-    if n["op"] == "fold":
-        return n["count"]
-    return (n["op"] != "removed") + sum(map(_size, n.get("children") or []))
-
-
-def _leaves(n: dict) -> bool:
-    """この文の次へは進まないと言えるか。"""
-    if n["op"] == "fold" or n["kind"] != "exit":
-        return False
-    return (n["after"] or n["before"])["text"].startswith(
-        ("break", "continue", "return", "throw", "co_return", "raise", "goto"))
-
-
-def _may_fall(case: dict, op: str) -> bool:
-    """次の分岐先へ処理が続く可能性があるか。新旧のどちらかで終了の文で終わらなければ、ある。"""
-    kids = case.get("children") or []
-    for other in ("removed", "added"):  # other を除くと、片方の版の並びになる
-        if op == other:  # switch 自体がない版は見ない
-            continue
-        side = [k for k in kids if k["op"] != other]
-        if not side or not _leaves(side[-1]):
-            return True
-    return False
-
-
-def _moved_later(entries: list, n: dict) -> bool:
-    """前に並ぶ削除された囲みの中に、変更後は n より後（か同じ行）になる文があるか。"""
-    stack = [c for e in entries if e["op"] == "removed" for c in e.get("children") or []]
-    while stack:
-        c = stack.pop()
-        if c.get("moved") and (not n.get("after") or c["after"]["line"] >= n["after"]["line"]):
-            return True
-        stack.extend(c.get("children") or [] if c.get("op") == "removed" else [])
-    return False
-
-
-def _sequence(nodes: list, rest: int | None = 0, in_try: bool = False, parent: str = "", op: str = "same") -> str:
-    """rest は、この並びの後に続く（変更後の）処理の件数。正確に数えられないときは None。
-
-    parent と op は、この並びを持つ文の種類と扱い。
-    """
-    out = []
-    for i, n in enumerate(nodes):
-        following = nodes[i + 1:]
-        inside_try = in_try
-        if parent == "switch":  # 並んでいる分岐先は数えない。次へ続く分岐先の中では件数を出さない
-            after = None if following and _may_fall(n, op) else rest
-        else:
-            if parent == "try" and n["slot"] != "catch":
-                inside_try = True
-                following = [m for m in following if m["slot"] != "catch"]
-            elif parent == "try":
-                following = []
-            unsure = rest is None or (n["op"] != "fold" and _moved_later(nodes[:i], n))
-            after = None if unsure else rest + sum(map(_size, following))
-        out.append(f'<li class="{_li_class(n)}">{_node(n, after, inside_try)}</li>')
-    return '<ol class="seq">' + "".join(out) + "</ol>"
-
-
-def _li_class(n: dict) -> str:
-    return "ends" if n["op"] != "fold" and n["kind"] == "exit" else ""
-
-
-def _node(n: dict, rest: int | None, in_try: bool) -> str:
-    if n["op"] == "fold":
-        return f'<div class="node fold">変更なし（{n["count"]}件省略）</div>'
-    op, kind = n["op"], n["kind"]
-    tag = f'<span class="tag {op}">{OP[op]}</span>' if op in OP else ""
-    if n.get("moved"):
-        tag = '<span class="tag moved">既存の処理</span>'
-    if op == "changed":
-        text = f'<span class="pair">{_diff_text(n["before"]["text"], n["after"]["text"])}</span>'
-    else:
-        text = f'<code>{e((n["after"] or n["before"])["text"])}</code>'
-    line = n["after"] or n["before"]
-    where = f'<span class="line">{"旧" if not n["after"] else ""}{line["line"]}行</span>'
-    head = f'<div class="node {op} k-{kind}"><span class="kind">{KIND.get(kind, "文")}</span>{tag}{text}{where}</div>'
-    kids = [c for c in n.get("children") or [] if c.get("slot") != "lambda"]
-    lambdas = [c for c in n.get("children") or [] if c.get("slot") == "lambda"]
-    if lambdas:  # 呼ばれる時期が分からないので、件数は数えない
-        head += (f'<div class="inside {op}"><div class="blabel">後で呼ばれる処理（ラムダ）</div>'
-                 f'{_sequence(lambdas, None, True)}</div>')
-    if not kids:
-        return head
-    if kind == "condition":
-        then = [c for c in kids if c.get("slot") != "else"]
-        other = [c for c in kids if c.get("slot") == "else"]
-        return (f'{head}<div class="branches {op}">{_branch("はい", then, op, rest, in_try)}'
-                f'{_branch("いいえ", other, op, rest, in_try)}</div>')
-    label = {"loop": "繰り返す処理", "switch": "分岐先", "case": "この場合の処理", "try": "例外を監視する処理"}.get(kind, "中の処理")
-    if kind == "loop":  # 途中で終了すると残りの回も通らないので、件数は数えない
-        rest = None
-    return (f'{head}<div class="inside {op}"><div class="blabel">{label}</div>'
-            f'{_sequence(kids, rest, in_try, kind, op)}</div>')
-
-
-def _branch(label: str, nodes: list, op: str, rest: int | None, in_try: bool) -> str:
-    if nodes:
-        ends = nodes[-1]["op"] != "fold" and nodes[-1]["kind"] == "exit"
-        content = _sequence(nodes, rest, in_try)
-        tail = f'<div class="tail end">{_ending(nodes[-1], rest, in_try)}</div>' if ends else '<div class="tail">次へ</div>'
-    else:
-        content, tail = "", '<div class="tail">そのまま次へ</div>'
-    extra = {"added": "・追加された経路", "removed": "・削除された経路"}.get(op, "") if nodes else ""
-    return f'<div class="branch"><div class="blabel">{label}{extra}</div>{content}{tail}</div>'
-
-
-def _ending(n: dict, rest: int | None, in_try: bool) -> str:
-    text = (n["after"] or n["before"])["text"]
-    if text.startswith("break"):
-        return "この繰り返し・分岐を抜ける"
-    if text.startswith("continue"):
-        return "次の繰り返しへ"
-    before = "変更前は" if n["op"] == "removed" else ""
-    if text.startswith("goto"):
-        return f"{before}指定の場所へ移る"
-    throws = text.startswith(("throw", "raise"))
-    if not throws and not text.startswith(("return", "co_return")):
-        return f"{before}ここで終了"  # マクロなどは条件付きかもしれないので、件数を出さない
-    if throws and in_try:
-        return f"{before}例外を投げる"
-    if n["op"] == "added" and rest:
-        return f"ここで終了（この後の{rest}件を通らない）"
-    if before and rest:
-        return f"変更前はここで終了（変更後はこの後の{rest}件へ進む）"
-    return f"{before}ここで終了"
+def _flow(f: dict) -> str:
+    """流れの図。新旧とも中身があれば、片方の版だけの図にも切り替えられる。"""
+    charts = views(f["flow"])
+    if not (f["before"] and f["after"]):
+        charts = charts[:1]
+    name = f"view-{e(f['id'])}"
+    tabs = [f'<input type="radio" name="{name}" id="{name}-{i}"{"" if i else " checked"}>'
+            f'<label for="{name}-{i}">{title}</label>' for i, (title, _) in enumerate(charts)] if len(charts) > 1 else []
+    return f'<div class="views">{"".join(tabs)}{"".join(f"<div class=view>{svg}</div>" for _, svg in charts)}</div>'
 
 
 def _accesses(f: dict, caps: list, labels: dict) -> str:
@@ -520,7 +402,7 @@ CSS = """
 --new:#1a3450;--newl:#5b9ad8;--newt:#b5d6f7}}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 "Yu Gothic UI","Hiragino Sans","Noto Sans JP",sans-serif}
-.wrap{max-width:1280px;margin:0 auto;padding:0 24px}a{color:var(--link)}code,del,ins{font-family:var(--mono);font-size:.875em;overflow-wrap:anywhere}
+.wrap{max-width:1280px;margin:0 auto;padding:0 24px}a{color:var(--link)}code,del,ins,.chart .code{font-variant-ligatures:none}code,del,ins{font-family:var(--mono);font-size:.875em;overflow-wrap:anywhere}
 .top{background:var(--card);border-bottom:1px solid var(--line);padding:24px 0 20px}
 h1{font-size:24px;line-height:1.4;margin:0 0 4px;font-weight:650}h2{font-size:20px;margin:36px 0 4px}h3{font-size:16px;margin:20px 0 8px}h4{font-size:14px;margin:24px 0 8px}
 h4 small{font-weight:400;color:var(--mute);margin-left:8px}.sub,.note,.shas,.empty{color:var(--mute);font-size:13px}.note{margin:0 0 12px}
@@ -548,16 +430,16 @@ nav a{display:block;padding:7px 10px;border-radius:5px;color:inherit;text-decora
 .panel{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:20px 24px 24px;margin-bottom:24px;scroll-margin-top:12px}.panel:focus{outline:none}.panel h3{margin:0;font-size:18px;overflow-wrap:anywhere}.panel>.sub{margin:4px 0 12px;overflow-wrap:anywhere}.js .panel:not(.on){display:none}
 .sig{line-height:2}.chips{list-style:none;display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0}.chips li{background:var(--soft);border-radius:4px;padding:3px 10px;font-size:13px;font-variant-numeric:tabular-nums}
 .cands{margin:0;padding-left:20px}
-.flow{min-width:min-content;padding:4px 2px 8px}.cap{font-size:12px;color:var(--mute);margin-left:14px}
-.seq{list-style:none;margin:0;padding:0}.seq>li{position:relative;padding-top:14px}.seq>li::before{content:"";position:absolute;left:22px;top:0;height:14px;border-left:2px solid var(--line)}
-.node{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;border:1px solid var(--line);background:var(--card);border-radius:5px;padding:6px 10px;width:fit-content;max-width:100%;min-width:180px}
-.node code,.node del,.node ins{min-width:0;flex:0 1 auto}.kind{font-size:12px;color:var(--mute);white-space:nowrap}.line{font-size:12px;color:var(--mute);margin-left:auto;padding-left:8px;white-space:nowrap}
-.node.added{background:var(--add);border-color:var(--addl)}.node.removed{background:var(--del);border-color:var(--dell)}.node.removed code{text-decoration:line-through}.node.changed{background:var(--chg);border-color:var(--chgl)}
-.node.fold{border-style:dashed;background:transparent;color:var(--mute);font-size:13px}.node.k-condition{border-width:2px;border-radius:16px;padding-inline:16px}
-.branches{display:flex;gap:16px;margin-left:22px;padding-top:12px;border-left:2px solid var(--line);padding-left:14px}.branch{flex:1 1 auto;min-width:150px;border-top:2px solid var(--line);padding-top:4px}
-.branches.added>.branch:first-child{border-top-color:var(--addl)}.branches.removed>.branch:first-child{border-top-color:var(--dell)}
-.inside{margin-left:22px;padding:8px 0 2px 14px;border-left:2px solid var(--line)}.inside.added{border-left-color:var(--addl)}.inside.removed{border-left-color:var(--dell)}
-.blabel{font-size:12px;color:var(--mute)}.tail{font-size:12px;color:var(--mute);margin:6px 0 0 14px}.tail::before{content:"↓ "}.tail.end::before{content:"■ "}.tail.end{color:var(--ink);font-weight:650}
+.views{display:flex;flex-wrap:wrap}.views>input{position:absolute;opacity:0;pointer-events:none}.views>label{order:0;border:1px solid var(--line);padding:4px 12px;font-size:13px;cursor:pointer;margin-right:-1px}
+.views>label:first-of-type{border-radius:5px 0 0 5px}.views>label:last-of-type{border-radius:0 5px 5px 0}.views>input:checked+label{background:var(--ink);color:var(--bg);border-color:var(--ink)}.views>input:focus-visible+label{outline:3px solid var(--link);outline-offset:2px}
+.view{order:1;flex:0 0 100%;min-width:0;overflow-x:auto;padding:14px 0 4px}.views>input~.view{display:none}.views>input:nth-of-type(1):checked~.view:nth-of-type(1),.views>input:nth-of-type(2):checked~.view:nth-of-type(2),.views>input:nth-of-type(3):checked~.view:nth-of-type(3){display:block}
+.chart{display:block;margin:0 auto;max-width:none;fill:var(--ink)}.chart .n>rect,.chart .n>path{fill:var(--card);stroke:var(--mute);stroke-width:1.2}
+.chart .added>rect,.chart .added>path{fill:var(--add);stroke:var(--addl);stroke-width:2}.chart .removed>rect,.chart .removed>path{fill:var(--del);stroke:var(--dell);stroke-width:2;stroke-dasharray:6 4}.chart .changed>rect,.chart .changed>path{fill:var(--chg);stroke:var(--chgl);stroke-width:2}
+.chart .n.fold>rect{fill:none;stroke:var(--line);stroke-dasharray:4 4}.chart .n.cap>rect{fill:var(--soft);stroke:none}.chart .frame>rect{fill:none;stroke:var(--mute);stroke-width:1;stroke-dasharray:3 4}
+.chart .code{font-family:var(--mono);font-size:12.5px}.chart .removed .code,.chart .old{text-decoration:line-through}.chart.single .removed .code{text-decoration:none}.chart .old{fill:var(--delt)}.chart .new{fill:var(--addt)}.chart .hit{font-weight:700}
+.chart .tag{font-size:12px;font-weight:650}.chart .added .tag{fill:var(--addt)}.chart .removed .tag{fill:var(--delt)}.chart .changed .tag{fill:var(--chgt)}.chart .moved .tag,.chart .same .tag{fill:var(--mute);font-weight:400}
+.chart .where,.chart .note{font-size:12px;fill:var(--mute)}.chart .label{font-size:12.5px;font-weight:650}.chart .label.added{fill:var(--addt)}.chart .label.removed{fill:var(--delt)}.chart .ending{font-size:12px;font-weight:650}
+.chart .edge{fill:none;stroke:var(--mute);stroke-width:1.5}.chart .tip{fill:var(--mute)}.chart .edge.added{stroke:var(--addl);stroke-width:2}.chart .tip.added{fill:var(--addl)}.chart .edge.removed{stroke:var(--dell);stroke-width:2;stroke-dasharray:6 4}.chart .tip.removed{fill:var(--dell)}.chart .edge.aside{stroke-dasharray:2 4}
 .access{width:auto;min-width:min(100%,520px)}.access th,.access td{padding:6px 16px 6px 0}.access tbody th{font:13px var(--mono);overflow-wrap:anywhere}.acc{display:inline-block;margin-right:6px;padding:0 7px;border-radius:3px;background:var(--soft);font-size:13px}.acc.added{background:var(--add);color:var(--addt);font-weight:650}.acc.removed{background:var(--del);color:var(--delt);font-weight:650}
 details{margin:10px 0}summary{cursor:pointer}
 @media (max-width:760px){.wrap{padding:0 14px}.detail{grid-template-columns:minmax(0,1fr)}.js nav{position:static;max-height:none}.panel{padding:16px 14px}.mapbox{overflow-x:auto}.map{min-width:820px}}
