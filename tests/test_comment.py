@@ -1452,3 +1452,22 @@ def test_long_unchanged_conditions_get_their_own_white_box():
 
 def test_elided_lambda_keeps_the_parentheses_closed():
     assert short("world.Query<A>().Each([&](A& a) {…") == "world.Query().Each(…)"
+
+
+def test_story_leaves_room_for_the_buttons_under_the_last_column():
+    """GitHub は図の右下に拡大・移動ボタンを重ねるので、右の列の最後を空ける。"""
+    from behavioral_diff.report.stories import Chart
+
+    def chart(*links):
+        made = Chart()
+        for _ in range(max(max(pair) for pair in links)):
+            made.box([("x", False)], "plain")
+        for a, b in links:
+            made.link(f"n{a}", f"n{b}")
+        return made.text()
+
+    assert "space" not in chart((1, 2), (1, 3))  # 2列なら重ならない
+    deep = chart((1, 2), (2, 3), (1, 4), (4, 5), (1, 6))
+    assert "n4 ~~~ space" in deep and deep.count("~~~") == 1 and "style space fill:none,stroke:none" in deep
+    assert chart(*((i, i + 1) for i in range(1, 9))).count("#160;") == 8
+    assert "space" in chart((1, 2), (2, 3), (3, 1))  # 循環があっても終わる

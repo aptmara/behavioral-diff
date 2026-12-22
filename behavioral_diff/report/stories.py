@@ -34,6 +34,7 @@ MAX_NAMES = 6  # 添え書きに並べる名前の数
 MAX_DEPTH = 5  # 呼び出し元をたどる段数
 MAX_MERGED = 7  # まとめた1つの箱の行数
 WRAP = 188  # 箱の中の文を折り返す幅
+BUTTONS = {3: 3, 4: 5, 5: 6, 6: 8}  # 図の列の数ごとの、GitHub の拡大・移動ボタンを避ける余白の行数。2列以下は重ならない
 NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 LEGEND = "🟥 変更前　🟩 変更後　↻ くり返し"
 INIT = ('%%{init: {"flowchart": {"wrappingWidth": 420, "nodeSpacing": 16, "rankSpacing": 22, "padding": 8, '
@@ -545,6 +546,7 @@ class Chart:
         self.classes: dict = {}
         self.count = 0
         self.seen: dict = {}
+        self.links: list = []
 
     def box(self, lines: list, css: str) -> str:
         self.count += 1
@@ -561,6 +563,7 @@ class Chart:
     def link(self, a, b: str) -> None:
         if a and (a, b) not in self.seen:
             self.seen[a, b] = True
+            self.links.append((a, b))
             self.lines.append(f"{a} --> {b}")
 
     def once(self, key, lines: list, css: str) -> str:
@@ -568,10 +571,27 @@ class Chart:
             self.seen[key] = self.box(lines, css)
         return self.seen[key]
 
+    def _space(self) -> list:
+        """右下に重なるボタンで箱が隠れないよう、いちばん右の列の最後に、見えない箱を置く。"""
+        column = {f"n{i}": 1 for i in range(1, self.count + 1)}
+        for _ in range(self.count):  # 循環があっても、箱の数だけで止まる
+            before = dict(column)
+            for a, b in self.links:
+                column[b] = max(column[b], min(column[a] + 1, self.count))
+            if column == before:
+                break
+        width = max(column.values(), default=0)
+        rows = BUTTONS.get(min(width, max(BUTTONS)), 0)
+        parents = [a for a, b in self.links if column[b] == width]
+        if not rows or not parents:
+            return []
+        return [f'space["{"<br>".join(["#160;"] * rows)}"]', f"{parents[-1]} ~~~ space",
+                "style space fill:none,stroke:none"]
+
     def text(self) -> str:
         used = [f"classDef {css} {STYLES[css]}" for css in self.classes]
         marks = [f"class {','.join(names)} {css}" for css, names in self.classes.items()]
-        return "\n".join(["```mermaid", INIT, "flowchart LR", *self.lines, *used, *marks, "```"])
+        return "\n".join(["```mermaid", INIT, "flowchart LR", *self.lines, *self._space(), *used, *marks, "```"])
 
 
 class Story:
