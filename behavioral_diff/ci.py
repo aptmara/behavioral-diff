@@ -119,8 +119,8 @@ def _run(args) -> int:
 
         command = ["compare", "--before", str(trees["before"]), "--after", str(trees["after"]), "--out", str(out),
                    "--before-settings", str(settings["before"]), "--after-settings", str(settings["after"]),
-                   f"--title={args.title}", f"--before-label=共通祖先 {before_sha[:10]}",
-                   f"--after-label=head {head_sha[:10]}"]
+                   f"--title={args.title}", "--before-label=共通祖先",
+                   "--after-label=head"]
         if args.repo_url:
             command.append(f"--repo-url={args.repo_url}")
         if args.jobs:
