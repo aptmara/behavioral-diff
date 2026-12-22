@@ -805,9 +805,9 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(comment, "_sleep", state.waits.append)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
 
-    def run(**env):
+    def run(event_body=None, **env):
         event = tmp_path / "event.json"
-        event.write_text(json.dumps({"workflow_run": state.run}), encoding="utf-8")
+        event.write_text(json.dumps(event_body or {"workflow_run": state.run}), encoding="utf-8")
         return comment.main({"GITHUB_EVENT_PATH": str(event), "GITHUB_TOKEN": TOKEN, "GITHUB_REPOSITORY": NAME,
                              "GITHUB_API_URL": f"http://127.0.0.1:{port}", **env})
 
@@ -827,6 +827,34 @@ def test_posts_for_fork_without_leaking_token(fake, capsys):
     auth = {p: a for _, p, _, a in fake.requests}
     assert auth["/blob"] is None and auth[f"/repos/{NAME}/actions/artifacts/9/zip"] == f"Bearer {TOKEN}"
     assert TOKEN not in "".join(capsys.readouterr()) + body
+
+
+def same_run(fake, result="success", source=NAME):
+    """解析と同じ実行の中のジョブとして動かす。"""
+    head = {"sha": HEAD, "repo": source and {"id": 1, "full_name": source}}
+    return fake.main({"pull_request": {"number": 5, "head": head}}, GITHUB_EVENT_NAME="pull_request",
+                     GITHUB_RUN_ID="7", BEHAVIORAL_DIFF_RESULT=result)
+
+
+@pytest.mark.parametrize("result", ["success", "failure"])
+def test_posts_from_a_job_in_the_same_run(fake, result):
+    assert same_run(fake, result) == 0
+    ((method, path, body),) = fake.writes
+    assert (method, path) == ("POST", f"/repos/{NAME}/issues/5/comments") and "Judge" in body and RUN_URL in body
+    assert not any(p.endswith("/pulls") for _, p, _, _ in fake.requests)
+
+
+def test_same_run_without_a_result_replaces_the_old_comment(fake):
+    fake.comments = [own(MARKER + " 前の成功", 8)]
+    assert same_run(fake, "cancelled") == 0 and comment.NO_RESULT in fake.writes[0][2]
+    fake.writes, fake.artifacts = [], []
+    assert same_run(fake, "failure") == 0 and comment.NO_RESULT in fake.writes[0][2]
+
+
+@pytest.mark.parametrize("result, source", [("skipped", NAME), ("success", "forker/repo"), ("success", None)])
+def test_same_run_does_nothing_for_forks(fake, result, source, capsys):
+    assert same_run(fake, result, source) == 0
+    assert fake.requests == [] and "何もしません" in capsys.readouterr().err
 
 
 def test_updates_own_last_comment_only(fake):

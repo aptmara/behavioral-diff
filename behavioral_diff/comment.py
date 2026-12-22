@@ -1,4 +1,6 @@
-"""解析の結果を PR のコメントに出す。workflow_run で起動した、書き込み権限のある信頼済みの側で動かす。
+"""解析の結果を PR のコメントに出す。書き込み権限のある、解析とは別のジョブで動かす。
+
+workflow_run で起動するか、pull_request の実行の中で解析のジョブの後に動かす。
 
 標準ライブラリだけを使い、言語アダプタは読み込まない。PR のコードは取得も実行もしない。
 成果物は PR のコードが動いた後のものなので、投稿先はイベントと API から求め、中身は検査してから本文を作り直す。
@@ -325,12 +327,33 @@ def publish(github: GitHub, number: int, head_sha: str, body: str) -> None:
             _pause(error, attempt)
 
 
+def _same_run(env, event: dict) -> dict | None:
+    """pull_request の実行の中で動くとき、workflow_run の run と同じ形にする。投稿できない PR なら None。"""
+    pull = event["pull_request"]
+    source = pull["head"]["repo"]
+    if not source or source["full_name"].lower() != env["GITHUB_REPOSITORY"].lower():
+        return None
+    return {"id": env["GITHUB_RUN_ID"], "event": "pull_request", "head_sha": pull["head"]["sha"],
+            "conclusion": env.get("BEHAVIORAL_DIFF_RESULT") or "success", "head_repository": source,
+            "number": int(pull["number"])}
+
+
 def _run(env) -> None:
     with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
         event = json.load(f)
+    name = env.get("GITHUB_EVENT_NAME", "workflow_run")
+    if name == "pull_request":
+        run = _same_run(env, event)
+        if run is None:
+            return _log("フォークからの PR には書き込めないので何もしません。結果はジョブの要約にあります")
+        return _post(env, run)
     run = event.get("workflow_run")
-    if env.get("GITHUB_EVENT_NAME", "workflow_run") != "workflow_run" or not isinstance(run, dict):
-        return _log("workflow_run イベントではないので何もしません")
+    if name != "workflow_run" or not isinstance(run, dict):
+        return _log("workflow_run か pull_request のイベントではないので何もしません")
+    _post(env, run)
+
+
+def _post(env, run: dict) -> None:
     if run.get("event") != "pull_request":
         return _log("pull_request の実行ではないので何もしません")
     if run.get("conclusion") in ("skipped", "action_required", "neutral", "stale"):
@@ -343,7 +366,7 @@ def _run(env) -> None:
         raise CommentError("GITHUB_TOKEN がありません")
     repo, run_id, head_sha = env["GITHUB_REPOSITORY"], int(run["id"]), str(run["head_sha"])
     github = GitHub(env.get("GITHUB_API_URL") or "https://api.github.com", repo, token)
-    pulls = find_pulls(github, repo, run)
+    pulls = [run["number"]] if "number" in run else find_pulls(github, repo, run)
     if not pulls:
         return _log("対象の PR がありません（閉じたか、更新されています）")
     server = (env.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")

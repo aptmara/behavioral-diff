@@ -324,7 +324,7 @@ def test_truncate_summary():
     assert table.endswith("| 行の内容 |\n\n" + ci.TRUNCATED + "\n")
 
 
-@pytest.mark.parametrize("path", ["action.yml", "comment/action.yml"])
+@pytest.mark.parametrize("path", ["action.yml", "comment/action.yml", ".github/workflows/pr.yml"])
 def test_action_yml_has_no_expressions_in_run_and_pins_actions(path):
     lines = (REPO / path).read_text(encoding="utf-8").splitlines()
     block = None  # run: | の字下げ
@@ -340,9 +340,27 @@ def test_action_yml_has_no_expressions_in_run_and_pins_actions(path):
             if found[2].strip().startswith(("|", ">")):
                 block = line.index("run:")
     uses = [m[1] for m in (re.search(r"\buses:\s*(\S+)", line) for line in lines) if m]
-    assert all(re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u) for u in uses), uses
+    assert all(re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u) for u in uses
+               if u not in ("./.behavioral-diff-action", "./comment")), uses
     if path == "action.yml":
         assert uses and any("format('{0}^1', github.sha)" in line for line in lines)
+
+
+def test_reusable_workflow_keeps_pr_code_away_from_the_write_token():
+    text = (REPO / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
+    compare, comment = text.split("\n  compare:\n")[1].split("\n  comment:\n")
+    assert "\npermissions: {}\n" in text and "write" not in compare
+    # 投稿のジョブで取るのは、この Action 自身だけ
+    assert comment.count("actions/checkout@") == 1 and "repository: ${{ job.workflow_repository }}" in comment
+    assert text.count("persist-credentials: false") == text.count("actions/checkout@") == 3
+    # 呼び出しの入力は、Action にある名前だけを同じ既定値で渡す
+    action = (REPO / "action.yml").read_text(encoding="utf-8")
+    passed = re.findall(r"^          ([\w-]+): \$\{\{ inputs\.([\w-]+) \}\}$", compare, re.M)
+    assert len(passed) == 4 and all(a == b and f"\n  {a}:\n" in action for a, b in passed)
+    # 利用側の例は、呼ばれる側が使う権限をすべて渡す
+    example = (REPO / "examples" / "behavioral-diff.yml").read_text(encoding="utf-8")
+    for permission in ("contents: read", "actions: read", "pull-requests: write"):
+        assert permission in comment and permission in example
 
 
 # ---- cmake と MSVC を使う通し

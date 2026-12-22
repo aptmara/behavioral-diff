@@ -1,0 +1,86 @@
+# 利用側のワークフローから呼ぶ（examples/behavioral-diff.yml）。
+# 解析は PR のコード（CMake の設定）を実行するので読み取り権限だけを渡し、書き込める投稿とはジョブを分ける
+name: Behavioral Diff PR
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: 解析する CMake のターゲット（1行1個。空ならすべて）
+        type: string
+        default: ""
+      cmake-args:
+        description: cmake に足す引数（1行1個）
+        type: string
+        default: ""
+      ignore-defines:
+        description: 値の違いを構成の変化に数えないマクロ名（1行1個）
+        type: string
+        default: ""
+      toolset:
+        description: MSVC の版
+        type: string
+        default: "14.44"
+      timeout-minutes:
+        description: 解析の制限時間（分）
+        type: number
+        default: 60
+
+permissions: {}
+
+# 同じ PR の古い実行は止める
+concurrency:
+  group: behavioral-diff-pr-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: 解析
+    runs-on: windows-2022
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          lfs: false
+
+      # 呼ばれたワークフローと同じ版の Action を使う
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .behavioral-diff-action
+          persist-credentials: false
+
+      - uses: ./.behavioral-diff-action
+        with:
+          targets: ${{ inputs.targets }}
+          cmake-args: ${{ inputs.cmake-args }}
+          ignore-defines: ${{ inputs.ignore-defines }}
+          toolset: ${{ inputs.toolset }}
+
+  comment:
+    name: コメント
+    needs: compare
+    # 解析が失敗しても、そのことを投稿する。フォークからの PR では書き込めないので、解析の要約だけにする
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      # PR のコードは checkout しない
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - uses: ./comment
+        with:
+          result: ${{ needs.compare.result }}
